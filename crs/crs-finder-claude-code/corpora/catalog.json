@@ -1,0 +1,38 @@
+[
+  {
+    "path": "json/minimal.json",
+    "sha256": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+    "source": "Finder project minimal format seed",
+    "license": "CC0-1.0",
+    "format": "json",
+    "size": 3,
+    "harness": "*",
+    "coverage_achieved": "measured per run",
+    "minimized": true,
+    "last_benchmark_helped": "unknown"
+  },
+  {
+    "path": "xml/minimal.xml",
+    "sha256": "9bd4e7da69e147e60c9d5d9124a0c57ef34363668a3b97e42c618d0756eafb7e",
+    "source": "Finder project minimal format seed",
+    "license": "CC0-1.0",
+    "format": "xml",
+    "size": 8,
+    "harness": "*",
+    "coverage_achieved": "measured per run",
+    "minimized": true,
+    "last_benchmark_helped": "unknown"
+  },
+  {
+    "path": "network-protocols/http-get",
+    "sha256": "120baf780244439a8437c1bcd2a1432c879d29281cdafbecca320295c18f545e",
+    "source": "Finder project minimal HTTP seed",
+    "license": "CC0-1.0",
+    "format": "network-protocols",
+    "size": 16,
+    "harness": "*",
+    "coverage_achieved": "measured per run",
+    "minimized": true,
+    "last_benchmark_helped": "unknown"
+  }
+]
