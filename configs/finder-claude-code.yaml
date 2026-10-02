@@ -1,0 +1,54 @@
+run_env: local
+docker_registry: local
+
+oss_crs_infra:
+  cpuset: "0-15"
+  memory: "64G"
+
+# LiteLLM profile: private DeepSeek first, organizer GLM escalation.
+llm_config:
+  litellm:
+    mode: internal
+    model_check: false
+    internal:
+      config_path: configs/litellm-config.yaml
+
+crs-finder-claude-code:
+  source:
+    local_path: crs/crs-finder-claude-code
+  cpuset: "0-15"
+  memory: "64G"
+  llm_budget: 50
+  additional_env:
+    ANTHROPIC_MODEL: zai-org/GLM-5.3
+    CLAUDE_CODE_SUBAGENT_MODEL: zai-org/GLM-5.3
+    ANTHROPIC_DEFAULT_OPUS_MODEL: zai-org/GLM-5.3
+    ANTHROPIC_DEFAULT_SONNET_MODEL: zai-org/GLM-5.3
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: zai-org/GLM-5.3
+    # All three GLM tiers are billed identically (probe-confirmed 2026-09-30),
+    # so model choice is about quality and rate-limit load, not cost. The
+    # bug-finding brains (reasoning, offensive, the driver) run on the most
+    # capable GLM-5.3. The high-volume seed GENERATOR lane runs on GLM-5.1 so its
+    # many rapid requests land on a *different* rate-limit counter than 5.3 —
+    # spreading load so neither model group throttles under ~16 parallel workers.
+    # GLM-5.1 is also the fallback / "change tack" rotation lane, so a stuck or
+    # throttled 5.3 lane retries on a different served model. GLM-5.2 was dropped
+    # entirely (its only purpose was cost tiering, which saves nothing here).
+    CRS_MODEL_GENERATOR: zai-org/GLM-5.1
+    CRS_MODEL_GENERATOR_FIX: zai-org/GLM-5.3
+    CRS_MODEL_REASONING: zai-org/GLM-5.3
+    CRS_MODEL_OFFENSIVE: zai-org/GLM-5.3
+    CRS_MODEL_FALLBACK: zai-org/GLM-5.1
+    CRS_MODEL_ROTATION: zai-org/GLM-5.1
+    CRS_MODEL_CASCADE: "true"
+    CRS_MODEL_CHEAP: deepseek/deepseek-v4.1-flash
+    CRS_MODEL_CHEAP_ATTEMPT_SECONDS: "900"
+    CRS_MODEL_ESCALATION_RESERVE_SECONDS: "14100"
+    CRS_MODEL_CHEAP_COST_FRACTION: "0.20"
+    CRS_MODEL_CHEAP_INPUT_COST_PER_TOKEN: "0.0000003"
+    CRS_MODEL_CHEAP_CACHE_READ_COST_PER_TOKEN: "0.000000006"
+    CRS_MODEL_CHEAP_CACHE_WRITE_COST_PER_TOKEN: "0.0000003"
+    CRS_MODEL_CHEAP_OUTPUT_COST_PER_TOKEN: "0.0000012"
+    CRS_COST_CEILING_USD: "50"
+    CLAUDE_CODE_EFFORT_LEVEL: high
+    CLAUDE_CODE_ALWAYS_ENABLE_EFFORT: "1"
