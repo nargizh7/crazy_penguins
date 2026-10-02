@@ -1,0 +1,57 @@
+#!/bin/bash
+# Use OSS-Fuzz's AFL++ compiler wrappers and driver, preserving project flags.
+set -euo pipefail
+: "${OUT:?OUT is required}"
+export FUZZING_ENGINE=afl
+
+normal_out="$OUT"
+compile
+
+# The first `compile` leaves the target's object files in the source tree. An
+# incremental build system (autotools/make/cmake) would then just RELINK those
+# non-CmpLog objects on the second compile below, producing a companion binary
+# with no CmpLog hooks (status "unavailable-no-hooks"). Reset each source repo to
+# a clean state first so the CmpLog pass actually re-instruments every source.
+# Fail-open: the normal build's output is already in $normal_out and is never
+# touched here; if a target cannot do a clean second compile, the `if compile`
+# below simply fails and CmpLog stays "unavailable" exactly as before.
+if [ -n "${SRC:-}" ] && [ -d "$SRC" ]; then
+  for repo in "$SRC"/*/; do
+    [ -d "$repo" ] || continue
+    if [ -d "$repo/.git" ]; then
+      git -C "$repo" clean -dfx >/dev/null 2>&1 || true
+      git -C "$repo" checkout -- . >/dev/null 2>&1 || true
+    else
+      make -C "$repo" distclean >/dev/null 2>&1 \
+        || make -C "$repo" clean >/dev/null 2>&1 || true
+      find "$repo" \( -name '*.o' -o -name '*.lo' -o -name '*.a' -o -name '*.la' \) \
+        -delete >/dev/null 2>&1 || true
+    fi
+  done
+fi
+
+# Build a separate CmpLog-instrumented companion set. This is optional and
+# fail-open because not every target build system tolerates a second compile.
+cmp_out="$(mktemp -d)"
+cmp_status="unavailable"
+if OUT="$cmp_out" AFL_LLVM_CMPLOG=1 compile; then
+  for candidate in "$cmp_out"/*; do
+    [ -f "$candidate" ] || continue
+    name="$(basename "$candidate")"
+    if [ -x "$candidate" ] && [ -x "$normal_out/$name" ]; then
+      if strings "$candidate" | grep -Eq "__cmplog_(ins|rtn|routine)"; then
+        cp "$candidate" "$normal_out/$name.cmplog"
+        cmp_status="available-hooks-confirmed"
+      else
+        cmp_status="unavailable-no-hooks"
+      fi
+    fi
+  done
+fi
+OUT="$normal_out"
+printf '{"status":"%s","instrumentation":"AFL_LLVM_CMPLOG=1"}\n' \
+  "$cmp_status" > "$OUT/cmplog-availability.json"
+
+test -x "$OUT/afl-fuzz"
+test -x "$OUT/afl-showmap"
+libCRS submit-build-output "$OUT" afl
