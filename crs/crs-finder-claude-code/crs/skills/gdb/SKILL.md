@@ -39,5 +39,5 @@ EOF
 gdb -q -batch -x /work/dbg.gdb --args "$HB" <input>
 ```
 Read the output, add commands (`up`, `p <expr>`, `x/16xb buf`, a deeper
-breakpoint, `watch <expr>`, `c` to the next hit …), and re-run.
+breakpoint, `watch <expr>`, `c` to the next hit …), and re-run. 
 Use gdb to understand and steer the input.

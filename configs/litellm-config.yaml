@@ -1,0 +1,63 @@
+# Dual-provider routes behind one evaluator-owned LiteLLM budget:
+# - DeepSeek-V4.1-Flash uses the team's private DeepSeek API key.
+# - GLM uses the organizer gateway/key.
+# Finder/Patcher containers talk only to this internal proxy; they never receive
+# either upstream credential directly.
+#
+# PRICES = real Z.ai list prices (2026-09-30), so CRC-Evaluate's LiteLLM accounting
+# meters each $50 trial against what we actually pay (organizer requirement: prices
+# must match the models used, for the audit). GLM-5.3/5.2/5.1 are all the SAME price
+# on Z.ai — $1.40/M input, $4.40/M output, $0.26/M cached input — so the cheaper
+# lanes buy diversity, not cost savings. Verify against the goldbug endpoint's own
+# rates if they differ from Z.ai list. Sources: requesty.ai/models/zai/glm-5,
+# pricepertoken.com/z-ai-glm-5. (cache-creation price is an estimate ~= input; the
+# openai/ GLM route rarely reports Anthropic-style cache tokens anyway.)
+model_list:
+  # Competition-facing alias -> the official DeepSeek API model ID. Prices use
+  # the documented PEAK rates as a conservative fixed ceiling (2026-10-01):
+  # $0.006/M cache-hit input, $0.30/M cache-miss input, $1.20/M output.
+  # Off-peak billing may be lower, but fixed peak accounting prevents a trial
+  # from exceeding its $50 limit when the run crosses a pricing window.
+  - model_name: deepseek/deepseek-v4.1-flash
+    litellm_params:
+      model: openai/deepseek-flash
+      api_base: os.environ/DEEPSEEK_API_BASE_URL
+      api_key: os.environ/DEEPSEEK_API_KEY
+    model_info:
+      input_cost_per_token: 0.0000003
+      cache_read_input_token_cost: 0.000000006
+      cache_creation_input_token_cost: 0.0000003
+      output_cost_per_token: 0.0000012
+
+  - model_name: zai-org/GLM-5.3
+    litellm_params:
+      model: openai/zai-org/GLM-5.3
+      api_base: os.environ/LITELLM_UPSTREAM_BASE_URL
+      api_key: os.environ/LITELLM_UPSTREAM_API_KEY
+    model_info:
+      input_cost_per_token: 0.0000014
+      cache_read_input_token_cost: 0.00000026
+      cache_creation_input_token_cost: 0.0000014
+      output_cost_per_token: 0.0000044
+
+  - model_name: zai-org/GLM-5.2
+    litellm_params:
+      model: openai/zai-org/GLM-5.2
+      api_base: os.environ/LITELLM_UPSTREAM_BASE_URL
+      api_key: os.environ/LITELLM_UPSTREAM_API_KEY
+    model_info:
+      input_cost_per_token: 0.0000014
+      cache_read_input_token_cost: 0.00000026
+      cache_creation_input_token_cost: 0.0000014
+      output_cost_per_token: 0.0000044
+
+  - model_name: zai-org/GLM-5.1
+    litellm_params:
+      model: openai/zai-org/GLM-5.1
+      api_base: os.environ/LITELLM_UPSTREAM_BASE_URL
+      api_key: os.environ/LITELLM_UPSTREAM_API_KEY
+    model_info:
+      input_cost_per_token: 0.0000014
+      cache_read_input_token_cost: 0.00000026
+      cache_creation_input_token_cost: 0.0000014
+      output_cost_per_token: 0.0000044
