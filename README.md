@@ -1,4 +1,4 @@
-# Crazy Penguins CRS: Finder and Patcher
+# <img src="./crazy-penguin.png" alt="Crazy Penguin" height="32"> Crazy Penguins CRS: Finder and Patcher
 
 This repository is a Cyber Reasoning System (CRS) that finds and fixes memory
 bugs in C/C++ and JVM targets. The **Finder** discovers crashing inputs (PoVs)
