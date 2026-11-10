@@ -5,29 +5,41 @@ bugs in C/C++ and JVM targets. The **Finder** discovers crashing inputs (PoVs)
 in a target, and the **Patcher** generates source patches that fix them.
 
 The Finder and Patcher are built on the **Claude Code CLI**, which is used only
-as the agent runtime (it plans, reads source, edits files, and runs tools). It
-is configured to call **DeepSeek** and **GLM** models through a local proxy. [CRC-Evaluate](https://github.com/Secure-Reasoning-Lab/CRC-Evaluate) is the separate harness that builds a benchmark target, runs the two stages,
+as the agent runtime (it plans, reads source, edits files, and runs tools). The
+current `final` configuration routes both components to **DeepSeek V4.1 Flash**
+through the evaluator's LiteLLM proxy; GLM routes remain available in the
+LiteLLM config but are not selected by the active agent lanes.
+[CRC-Evaluate](https://github.com/Secure-Reasoning-Lab/CRC-Evaluate) is the separate harness that builds a benchmark target, runs the two stages,
 scores PoVs into CPVs, and independently verifies each patch.
 
-## Tested on
+## Planned final-round VM run
 
-This is the machine the workflow was last run on. It is the known-good baseline,
-not a hard requirement. More CPU and memory is better, and significantly less
-may run out of memory under Docker.
+We plan to run the `final` branch on the Google Compute Engine VM
+`crazy-penguins-final-round` in project `aixcc-crs-2026-513318`, zone
+`us-east4-a`. It is an `n4-custom-12-98304` instance with **12 vCPUs and 96 GB
+configured RAM** (94 GiB visible in the guest), running Ubuntu 22.04. Its
+500 GB Hyperdisk Balanced boot disk is provisioned for 9,000 IOPS and 480 MiB/s
+throughput; the guest sees a 485 GiB root filesystem. Docker with Compose and
+the `uv` Python tool are installed. These are the VM's resources, not an
+organizer specification or a measured result for this branch.
 
-| Component      | Value                      |
-| -------------- | -------------------------- |
-| Machine        | MacBook Air, Apple M4      |
-| CPU and memory | 10 cores, 32 GB            |
-| OS             | macOS 26.6.2 (build 25G83) |
-| Docker         | 29.7.2 with Compose v2     |
-| uv             | 0.12.13                    |
-| Python         | 3.14.2                     |
+The plan is to register this repository's Finder and Patcher with the separate
+CRC-Evaluate qualification harness, then do a small end-to-end smoke test before
+running the final-round queue. Each queue row must specify its benchmark,
+`delta` or `full` mode, harness, and sanitizer; in particular, do not let a
+missing sanitizer column silently select the evaluator default. The Finder
+runs first, and the Patcher consumes its validated PoVs. Keep runs in a named
+evaluator `.run/` directory so logs and results from separate attempts stay
+separate. Run benchmarks sequentially on this 12-vCPU VM, monitor free disk
+space, and review the evaluator's PoV and patch verdicts rather than treating
+an agent's own report as a score. The final-round benchmark list and outcomes
+are not claimed here until they are actually run.
 
-The run profiles in [`configs/`](configs/) default to 16 cores and 64 GB (the
-competition baseline). On a smaller host the campaign's `local` resource profile
-fits the run to Docker's available CPUs and about 80 percent of its memory, which
-is how this 10-core, 32 GB laptop ran at roughly 10 CPUs and 25 GB.
+The repository's run profiles may request up to 16 cores and 64 GB. On this
+VM, use a 12-core, 64 GB evaluator resource allocation (for example,
+`CORES=12 MEMORY=64G` with the evaluator queue runner) and check generated
+configs before launching. The VM has no swap, so avoid concurrent benchmark
+builds that compete for memory and disk.
 
 ## How it fits together
 
@@ -59,7 +71,7 @@ Top level:
 - [`submission.yaml`](submission.yaml) names the Finder and Patcher that form the submission.
 - [`configs/`](configs/) holds the run profiles the driver reads:
   [`litellm-config.yaml`](configs/litellm-config.yaml) defines the model routes
-  (the single active DeepSeek route), and
+  (DeepSeek is selected by the current agent profiles), and
   [`finder-claude-code.yaml`](configs/finder-claude-code.yaml) and
   [`patcher-claude-code.yaml`](configs/patcher-claude-code.yaml) set the per-stage
   models, budgets, and environment.
@@ -111,9 +123,9 @@ requests are sent to, and the key is the secret that authenticates them.
 | Variable                    | What it is
 | --------------------------- | ------------------------------------------------------------ |
 | `DEEPSEEK_API_BASE_URL`     | the DeepSeek Messages API, `https://api.deepseek.com/anthropic` |
-| `DEEPSEEK_API_KEY`          | your private DeepSeek key, used for the cheap first attempts |
-| `LITELLM_UPSTREAM_BASE_URL` | the organizer GLM gateway address                            |
-| `LITELLM_UPSTREAM_API_KEY`  | the organizer-issued key for the GLM models                  |
+| `DEEPSEEK_API_KEY`          | key for the selected DeepSeek model route                     |
+| `LITELLM_UPSTREAM_BASE_URL` | upstream model gateway address                                |
+| `LITELLM_UPSTREAM_API_KEY`  | key for optional upstream model routes                        |
 
 
 ## Step 0: configure before your first run
@@ -141,8 +153,8 @@ ln -s ../CRC-Evaluate CRC-Evaluate
 
 You also need, for the same reason the campaign checks them: Docker running (it
 builds targets in containers), [uv](https://docs.astral.sh/uv/) installed (it
-runs CRC-Evaluate), Tailscale connected to the organizer network (the GLM gateway
-is only reachable there), and Hugging Face access to the gated CRSBench dataset
+runs CRC-Evaluate), Tailscale connected if an upstream gateway requires the
+organizer network, and Hugging Face access to the gated CRSBench dataset
 (the targets are downloaded from it).
 
 Confirm the setup is sound before spending money on a run:
