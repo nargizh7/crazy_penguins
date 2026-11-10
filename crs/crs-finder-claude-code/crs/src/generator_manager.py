@@ -8,6 +8,21 @@ logger=logging.getLogger("crs.generators")
 _ALLOWED_IMPORTS={"random","struct","zlib","json","math","binascii"}
 _BLOCKED_CALLS={"open","exec","eval","compile","__import__","input","breakpoint"}
 class GeneratorValidationError(ValueError):pass
+
+
+def validate_generator_source(path:Path)->None:
+    """Static contract check shared by the generator lane and `crs-gen`."""
+    try:
+        tree=ast.parse(path.read_text())
+    except SyntaxError as exc:
+        raise GeneratorValidationError(f"syntax error: {exc}") from exc
+    funcs={n.name for n in tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))}
+    if not funcs&{"generate","mutate"}:raise GeneratorValidationError("generator needs generate(rnd) or mutate(rnd, seed)")
+    for node in ast.walk(tree):
+        if isinstance(node,(ast.Import,ast.ImportFrom)):
+            names=[a.name.split(".")[0] for a in node.names] if isinstance(node,ast.Import) else [(node.module or "").split(".")[0]]
+            if any(name not in _ALLOWED_IMPORTS for name in names):raise GeneratorValidationError(f"disallowed import: {names}")
+        if isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id in _BLOCKED_CALLS:raise GeneratorValidationError(f"disallowed call: {node.func.id}")
 class GeneratorManager:
     def __init__(self,root:Path,corpus_manager,candidates:Path|None=None):
         self.root=root;self.corpus=corpus_manager;self.candidates=candidates;self.pending=root/"pending";self.accepted=root/"accepted";self.rejected=root/"rejected";self.results=root/"generator-results.jsonl"
@@ -17,15 +32,7 @@ class GeneratorManager:
         # generators run on a cadence rather than on every 2-second controller tick.
         self.batch_seconds=env_int("CRS_GENERATOR_BATCH_SECONDS",60,0,3600);self.last_batch_at=float("-inf")
         if self.sandbox not in {"bwrap","resource"}:raise ValueError("CRS_GENERATOR_SANDBOX must be bwrap or resource")
-    def validate_source(self,path:Path)->None:
-        source=path.read_text();tree=ast.parse(source)
-        funcs={n.name for n in tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))}
-        if not funcs&{"generate","mutate"}:raise GeneratorValidationError("generator needs generate(rnd) or mutate(rnd, seed)")
-        for node in ast.walk(tree):
-            if isinstance(node,(ast.Import,ast.ImportFrom)):
-                names=[a.name.split(".")[0] for a in node.names] if isinstance(node,ast.Import) else [(node.module or "").split(".")[0]]
-                if any(name not in _ALLOWED_IMPORTS for name in names):raise GeneratorValidationError(f"disallowed import: {names}")
-            if isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id in _BLOCKED_CALLS:raise GeneratorValidationError(f"disallowed call: {node.func.id}")
+    def validate_source(self,path:Path)->None:validate_generator_source(path)
     @staticmethod
     def _limits():
         resource.setrlimit(resource.RLIMIT_CPU,(5,5));resource.setrlimit(resource.RLIMIT_FSIZE,(32*1024*1024,32*1024*1024));resource.setrlimit(resource.RLIMIT_NOFILE,(32,32))

@@ -58,8 +58,8 @@ def _build_cmd(hb, corpus: Path, pov_out: Path, *, seconds: int, jobs: int,
         hb, str(corpus),
         f"-artifact_prefix={pov_out}/",
         f"-fork={jobs}",
-        # Reload the corpus dir periodically so a long-running fuzzer picks up seeds
-        # dumped in by `add-seeds` (or written directly) WITHOUT a restart.
+        # Has no effect under -fork (checked on a real binary): the supervisor restarts
+        # the campaign to load merged seeds (FuzzSupervisor.reload_for_new_seeds).
         "-reload=1",
         "-ignore_crashes=1",
         "-ignore_timeouts=1",
@@ -118,6 +118,58 @@ def fuzz(harness: str, *, corpus: Path, pov_out: Path, build_dir=None,
     return r.returncode
 
 
+def _merge_flags() -> list[str]:
+    """Flags every libFuzzer `-merge=1` invocation needs to survive a big corpus.
+
+    The default 2 GiB RSS limit killed every merge in the v3 runs
+    (`out-of-memory (used: 17352Mb; limit: 2048Mb)` on a 59k-file corpus), and a
+    single hanging unit must not block the merge for its full default timeout.
+    """
+    from crs.src.limits import env_int
+    rss = env_int("CRS_MERGE_RSS_LIMIT_MB", 8192, 0, 262144)
+    return [f"-rss_limit_mb={rss}", "-timeout=25", "-detect_leaks=0", "-close_fd_mask=3"]
+
+
+def minimize_live_corpus(harness: str, *, build_dir=None, timeout: int = 900) -> tuple[int, int]:
+    """Replace the live corpus with its coverage-minimal subset without stopping fuzzers.
+
+    Extra units are moved to an archive directory beside the corpus, never deleted.
+    A running libFuzzer keeps its in-memory corpus and reloads the directory as
+    usual; AFL and the merge/coverage tools, which read the directory, benefit
+    immediately. Returns (files before, files after).
+    """
+    bd = resolve_build_dir("asan", build_dir)
+    hb = require_harness(bd, harness)
+    corpus = corpus_dir(harness)
+    before = _count(corpus)
+    if before == 0:
+        return 0, 0
+    tmp = Path(tempfile.mkdtemp(prefix=f".minimize-{_slug(harness)}-", dir=str(corpus.parent)))
+    try:
+        cmd = [hb, str(tmp), str(corpus), "-merge=1", *_merge_flags()]
+        result = run(cmd, timeout=timeout, capture=False)
+        if result.returncode:
+            raise RuntimeError(f"corpus minimization failed ({result.returncode})")
+        merged = [p for p in tmp.iterdir() if p.is_file()]
+        if not merged or len(merged) >= before:
+            return before, before
+        keep = {p.name for p in merged}
+        archive = corpus.parent / f".{_slug(harness)}-archive" / time.strftime("%Y%m%dT%H%M%S")
+        archive.mkdir(parents=True, exist_ok=True)
+        for p in list(corpus.iterdir()):
+            if p.is_file() and p.name not in keep:
+                shutil.move(str(p), str(archive / p.name))
+        for p in merged:
+            if not (corpus / p.name).exists():
+                shutil.move(str(p), str(corpus / p.name))
+        after = _count(corpus)
+        print(f"[crs-fuzz] minimized live corpus for {harness}: {before} -> {after} "
+              f"(extras archived under {archive})")
+        return before, after
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def merge_corpus(harness: str, *, build_dir=None, timeout: int = 900) -> int:
     """Minimize the canonical corpus in place via libFuzzer `-merge=1`.
 
@@ -137,7 +189,7 @@ def merge_corpus(harness: str, *, build_dir=None, timeout: int = 900) -> int:
     # swap it back in (merge into a sibling temp dir so the swap is a local move).
     tmp = Path(tempfile.mkdtemp(prefix=f".merge-{_slug(harness)}-", dir=str(corpus.parent)))
     try:
-        cmd = [hb, str(tmp), str(corpus), "-merge=1", "-detect_leaks=0", "-close_fd_mask=3"]
+        cmd = [hb, str(tmp), str(corpus), "-merge=1", *_merge_flags()]
         result = run(cmd, timeout=timeout, capture=False)
         if result.returncode:
             raise SystemExit(f"corpus merge failed ({result.returncode})")
@@ -387,7 +439,7 @@ def add_seeds(harness: str, candidate, *, build_dir=None, timeout: int = 900) ->
     # `-merge=1 OUT IN`: fold IN's coverage-increasing units into OUT (the live
     # corpus), keeping OUT's existing files. New files appear in the corpus dir,
     # which the running fuzzer reloads.
-    cmd = [hb, str(corpus), str(cand), "-merge=1", "-detect_leaks=0", "-close_fd_mask=3"]
+    cmd = [hb, str(corpus), str(cand), "-merge=1", *_merge_flags()]
     result = run(cmd, timeout=timeout, capture=False)
     if result.returncode:
         raise SystemExit(f"seed merge failed ({result.returncode})")

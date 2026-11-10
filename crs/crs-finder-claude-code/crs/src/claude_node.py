@@ -1,27 +1,10 @@
-"""Shared Claude Code (`claude -p`) process adapter and LangGraph wrapper.
+"""Headless Claude Code (`claude -p`) process adapter.
 
-This module runs one-shot, headless Claude Code invocations for every workflow
-and also exposes a callable LangGraph node. It parses the stream-json event log,
-enforces the shared process timeout, and records the assistant's final answer.
-
-Plumbing (env/auth, .claude.json, stream-json parsing, process-group timeout)
-mirrors the patterns in ~/post/crs-claude-code so the node behaves the same way
-inside an oss-crs container.
-
-Typical use:
-
-    from langgraph.graph import StateGraph, START, END
-    from crs.src.claude_node import ClaudeState, ClaudeCodeNode, configure_claude_env
-
-    configure_claude_env(config)               # once, at startup
-    node = ClaudeCodeNode(cwd=source_dir, system_prompt="You are ...")
-
-    g = StateGraph(ClaudeState)
-    g.add_node("claude", node)
-    g.add_edge(START, "claude")
-    g.add_edge("claude", END)
-    app = g.compile()
-    app.invoke({"messages": [HumanMessage("Find a bug in harness X")]})
+Runs one bounded, single-shot Claude Code invocation for a Finder worker,
+parses the stream-json event log, enforces the process timeout, and records the
+assistant's final answer plus usage. Plumbing (env/auth, .claude.json,
+stream-json parsing, process-group timeout) mirrors the patterns in
+~/post/crs-claude-code so the adapter behaves the same inside an oss-crs container.
 """
 
 from __future__ import annotations
@@ -36,13 +19,11 @@ import time
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, Callable, Sequence, TypedDict
-
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
-from langgraph.graph.message import add_messages
+from typing import Any, Sequence
 
 logger = logging.getLogger("crs.claude_node")
 
+from crs.src.allocator import budget_exhausted
 from crs.src.limits import env_int
 DEFAULT_TIMEOUT = env_int("AGENT_TIMEOUT", 1800, 1)
 
@@ -143,6 +124,15 @@ class ClaudeResult:
     model_usage: dict[str, Any] | None = None
     stderr: str = ""
     assistant_texts: list[str] = field(default_factory=list)  # every assistant turn
+    # Claude Code's stop reason, e.g. "success", "error_max_turns" or
+    # "error_max_budget_usd" (the per-task allocation was spent).
+    subtype: str | None = None
+    attempts: int = 1
+    startup_stalled: bool = False       # killed: no output at all within the startup window
+
+    @property
+    def allocation_spent(self) -> bool:
+        return self.subtype == "error_max_budget_usd"
 
 
 def model_evidence(result: ClaudeResult, *, phase: str, prompt: str,
@@ -154,6 +144,7 @@ def model_evidence(result: ClaudeResult, *, phase: str, prompt: str,
         "output_chars": len(result.text), "returncode": result.returncode,
         "timed_out": result.timed_out, "session_id": result.session_id,
         "num_turns": result.num_turns, "total_cost_usd": result.total_cost_usd,
+        "subtype": result.subtype,
         "provider_duration_ms": result.duration_ms, "requested_model": result.requested_model,
         "usage": result.usage,
         "model_usage": result.model_usage, **identity,
@@ -173,11 +164,40 @@ def _is_retryable_error(result: ClaudeResult) -> bool:
     would only spend more of it. A content-safety block (e.g. a Cyber Usage
     Policy trip) is not transient - the same request will fail again, and
     retrying it is not an appropriate way to route around a safety
-    classifier. Both are deliberately excluded.
+    classifier. An exhausted LiteLLM key budget also arrives as HTTP 429 but
+    never clears during a trial. All three are deliberately excluded.
     """
-    if result.timed_out:
+    if result.startup_stalled:
+        return True
+    if result.timed_out or result.allocation_spent:
+        return False
+    if budget_exhausted("\n".join((result.text or "", result.stderr or ""))):
         return False
     return bool(_RETRYABLE_PATTERN.search("\n".join((result.text or "", result.stderr or ""))))
+
+
+def _carry_attempt(previous: ClaudeResult | None, result: ClaudeResult) -> ClaudeResult:
+    """Fold an earlier attempt into the latest one so nothing it cost is lost.
+
+    V6 lost $30.84 of real spend because only the final retry's result (a $0
+    rejection) reached the cost ledger.
+    """
+    if previous is None:
+        return result
+    result.total_cost_usd = (previous.total_cost_usd or 0.0) + (result.total_cost_usd or 0.0)
+    if previous.usage or result.usage:
+        merged = dict(previous.usage or {})
+        for key in _USAGE_KEYS:
+            try:
+                merged[key] = (int(merged.get(key, 0) or 0)
+                               + int((result.usage or {}).get(key, 0) or 0))
+            except (TypeError, ValueError):
+                pass
+        result.usage = merged
+    result.num_turns = ((previous.num_turns or 0) + (result.num_turns or 0)) or None
+    result.assistant_texts = previous.assistant_texts + result.assistant_texts
+    result.attempts = previous.attempts + 1
+    return result
 
 
 def _attempt_log_path(path: Path | str, attempt: int) -> Path:
@@ -190,6 +210,9 @@ def _attempt_log_path(path: Path | str, attempt: int) -> Path:
 
 # Claude Code's built-in network tools; removed from every Finder worker (R-05).
 NO_WEB_TOOLS = ("WebFetch", "WebSearch")
+
+_USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
+               "cache_creation_input_tokens")
 
 
 def run_recorded_claude(
@@ -222,10 +245,11 @@ def run_recorded_claude(
     """
     attempt = 0
     remaining_cost = max_budget_usd
+    previous: ClaudeResult | None = None
     while True:
         attempt += 1
         started = time.monotonic()
-        result = run_claude_p(
+        current = run_claude_p(
             prompt,
             cwd=cwd,
             system_prompt=system_prompt,
@@ -238,9 +262,10 @@ def run_recorded_claude(
             disallowed_tools=disallowed_tools,
         )
         elapsed = time.monotonic() - started
+        attempt_cost = current.total_cost_usd or 0.0
         ledger.append(
             model_evidence(
-                result,
+                current,
                 phase=phase,
                 prompt=prompt,
                 elapsed_seconds=elapsed,
@@ -248,12 +273,14 @@ def run_recorded_claude(
                 **identity,
             )
         )
+        result = _carry_attempt(previous, current)
+        previous = result
         if not result.is_error or attempt > max_retries or not _is_retryable_error(result):
             return result
         if remaining_cost is not None:
             # Capacity failures normally cost nothing. If the provider reports
             # usage, subtract it so retries share one hard call budget.
-            remaining_cost -= result.total_cost_usd or 0.0
+            remaining_cost -= attempt_cost
             if remaining_cost <= 0:
                 return result
         wait = retry_backoff_seconds * attempt
@@ -266,101 +293,6 @@ def run_recorded_claude(
             attempt, max_retries + 1, wait, (result.text or "")[:200],
         )
         time.sleep(wait)
-
-
-INVESTIGATION_COMPLETE = "INVESTIGATION_COMPLETE"
-
-
-def run_with_relaunch(
-    initial_prompt: str,
-    follow_up: Callable[[ClaudeResult, int], str | None],
-    *,
-    cwd: Path | str,
-    system_prompt: str,
-    ledger: Any,
-    phase: str,
-    budget: Any,
-    log_path: Callable[[int], Path | str],
-    model: str | None = None,
-    max_rounds: int = 3,
-    min_remaining_seconds: float = 300.0,
-    cost_ceiling_usd: float | None = None,
-    completion_ready: Callable[[ClaudeResult, int], bool] | None = None,
-    **identity: Any,
-) -> list[ClaudeResult]:
-    """Run Claude, then relaunch with a follow-up while real budget remains.
-
-    A single one-shot call reliably stops as soon as the model considers
-    itself "done," even when told in the system prompt to keep using the
-    budget - confirmed by comparing session length before and after adding
-    that instruction on a real run (no measurable change). This replaces
-    the text-only ask with a structural one: after each round, a fresh,
-    short prompt asks the model to say so explicitly if it is genuinely
-    finished, otherwise continue - and the loop is bounded by max_rounds and
-    an optional cost ceiling so it can never itself become an unbounded-cost
-    risk (see the real per-harness token/cost data this was built from).
-
-    ``follow_up(result, round_num)`` builds the next round's prompt from the
-    previous result; returning ``None`` also stops the loop early.
-    """
-    results: list[ClaudeResult] = []
-    total_cost = 0.0
-    prompt = initial_prompt
-    session_id: str | None = None
-    for round_num in range(1, max_rounds + 1):
-        remaining = budget.remaining(1800)
-        if remaining <= 0:
-            logger.info("run_with_relaunch: stopping, run budget exhausted")
-            break
-        if results and remaining < min_remaining_seconds:
-            logger.info("run_with_relaunch: stopping, only %.0fs of budget left", remaining)
-            break
-        remaining_cost = None if cost_ceiling_usd is None else cost_ceiling_usd - total_cost
-        if remaining_cost is not None and remaining_cost <= 0:
-            logger.info("run_with_relaunch: stopping, cost ceiling $%.2f reached (spent $%.2f)",
-                        cost_ceiling_usd, total_cost)
-            break
-        result = run_recorded_claude(
-            prompt,
-            cwd=cwd,
-            system_prompt=system_prompt,
-            timeout=remaining,
-            log_path=log_path(round_num),
-            ledger=ledger,
-            phase=phase,
-            model=model,
-            resume_session_id=session_id,
-            max_budget_usd=remaining_cost,
-            round=round_num,
-            **identity,
-        )
-        results.append(result)
-        total_cost += result.total_cost_usd or 0.0
-        session_id = result.session_id or session_id
-        if result.is_error and not result.timed_out:
-            # A genuine error (API failure, content-safety block, session
-            # limit) won't be fixed by another round - stop. A round that
-            # simply ran out of its own time slice while still working
-            # (timed_out) is different: real investigation likely happened,
-            # a session id is very likely captured by now, and it's worth
-            # continuing rather than discarding that work. The `not
-            # session_id` guard below still catches the case where even a
-            # timed-out round produced nothing usable to resume from.
-            break
-        if (result.text or "").strip().upper().startswith(INVESTIGATION_COMPLETE):
-            if completion_ready is None or completion_ready(result, round_num):
-                logger.info("run_with_relaunch: completion accepted at round %d", round_num)
-                break
-            logger.info("run_with_relaunch: completion request rejected at round %d", round_num)
-        if round_num == max_rounds:
-            break
-        if not session_id:
-            logger.warning("run_with_relaunch: cannot preserve context without a session id")
-            break
-        prompt = follow_up(result, round_num)
-        if prompt is None:
-            break
-    return results
 
 
 def _block_text(content: Any) -> str:
@@ -399,7 +331,9 @@ def run_claude_p(
     Streams ``--output-format stream-json`` so each event is parsed as it
     arrives: assistant text is logged live and the terminal ``result`` event
     supplies the final answer plus cost/turn metadata. On timeout the whole
-    process group is terminated.
+    process group is terminated. Usage is also accumulated from the streamed
+    assistant events, so a session killed at its time slice still reports the
+    tokens it consumed instead of zero.
 
     ``skip_permissions`` (default True) passes ``--dangerously-skip-permissions``
     so every tool runs unprompted. Set it False to actually enforce
@@ -447,6 +381,12 @@ def run_claude_p(
 
     try:
         child_env = os.environ.copy()
+        # No network beyond the LiteLLM proxy during a scored run: no update
+        # checks, telemetry or error reports from the CLI (organizer rule).
+        child_env.setdefault("DISABLE_AUTOUPDATER", "1")
+        child_env.setdefault("DISABLE_TELEMETRY", "1")
+        child_env.setdefault("DISABLE_ERROR_REPORTING", "1")
+        child_env.setdefault("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         if model:
             # Keep Claude Code's own subagents on the selected tier. Without
             # this, the top-level --model may be DeepSeek while nested Task
@@ -483,6 +423,23 @@ def run_claude_p(
     watchdog = threading.Timer(timeout, expire)
     watchdog.daemon = True
     watchdog.start()
+    # V10 atlanta-file task-000011: the CLI printed nothing (no init event, no
+    # session id) for its whole 602 s slot. A launch that has said nothing in
+    # this window is killed and retried with the time that is left.
+    first_output = threading.Event()
+    stalled = threading.Event()
+    def startup_expire():
+        if not first_output.is_set():
+            stalled.set()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    startup_seconds = env_int("CRS_CLAUDE_STARTUP_SECONDS", 120, 15, 3600)
+    startup_watchdog = threading.Timer(startup_seconds, startup_expire)
+    startup_watchdog.daemon = True
+    if timeout and startup_seconds < timeout:
+        startup_watchdog.start()
     finished = threading.Event()
     def cancel_when_requested():
         while not finished.wait(0.2):
@@ -499,12 +456,17 @@ def run_claude_p(
     stderr_reader = threading.Thread(target=drain_stderr, daemon=True)
     stderr_reader.start()
     saw_result = False
+    # Streamed usage, de-duplicated per message id: Claude Code emits one
+    # assistant event per content block and each carries the message's usage.
+    streamed_usage = {key: 0 for key in _USAGE_KEYS}
+    seen_messages: set[str] = set()
 
     try:
         proc.stdin.write(prompt)
         proc.stdin.close()
 
         for line in proc.stdout:
+            first_output.set()
             if raw_log:
                 raw_log.write(line)
             line = line.strip()
@@ -524,14 +486,25 @@ def run_claude_p(
             if event.get("session_id"):
                 result.session_id = event["session_id"]
             if etype == "assistant":
-                text = _block_text(event.get("message", {}).get("content"))
+                message = event.get("message", {}) or {}
+                text = _block_text(message.get("content"))
                 if text:
                     result.assistant_texts.append(text)
                     logger.info("[claude] %s", text)
+                message_id = str(message.get("id") or "")
+                usage = message.get("usage") or {}
+                if message_id and message_id not in seen_messages and isinstance(usage, dict):
+                    seen_messages.add(message_id)
+                    for key in _USAGE_KEYS:
+                        try:
+                            streamed_usage[key] += int(usage.get(key, 0) or 0)
+                        except (TypeError, ValueError):
+                            pass
             elif etype == "result":
                 saw_result = True
                 result.text = event.get("result", "") or ""
                 result.is_error = bool(event.get("is_error", False))
+                result.subtype = event.get("subtype")
                 result.num_turns = event.get("num_turns")
                 result.total_cost_usd = event.get("total_cost_usd")
                 result.duration_ms = event.get("duration_ms")
@@ -558,6 +531,7 @@ def run_claude_p(
     finally:
         finished.set()
         watchdog.cancel()
+        startup_watchdog.cancel()
         _kill_group(proc)
         if proc.stdout:
             proc.stdout.close()
@@ -573,14 +547,23 @@ def run_claude_p(
     if timed_out.is_set():
         result.is_error = True
         result.timed_out = True
+    elif stalled.is_set():
+        result.is_error = True
+        result.startup_stalled = True
+        result.stderr = (result.stderr + "\n" if result.stderr else "") + "claude startup stall: no output"
     if not saw_result:
         result.is_error = True  # exit 0 without a terminal result is incomplete
     if result.returncode not in (0, None):
         result.is_error = True
 
-    # Fall back to the last assistant turn if no terminal result event arrived.
+    # Fall back to the last assistant turn if no terminal result event arrived,
+    # and to the streamed per-message usage so killed sessions are still metered.
     if not result.text and result.assistant_texts:
         result.text = result.assistant_texts[-1]
+    if result.usage is None and seen_messages:
+        result.usage = dict(streamed_usage)
+    if result.num_turns is None and seen_messages:
+        result.num_turns = len(seen_messages)
 
     if result.returncode not in (0, None):
         logger.warning("claude -p exited rc=%s (is_error=%s)", result.returncode, result.is_error)
@@ -598,100 +581,3 @@ def _kill_group(proc: subprocess.Popen) -> None:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         pass
-
-
-# ---------------------------------------------------------------------------
-# LangGraph node
-# ---------------------------------------------------------------------------
-class ClaudeState(TypedDict):
-    """Minimal LangGraph state for a Claude Code conversation.
-
-    Extend this with your own keys (harness, pov_dir, findings, ...) in your
-    graph; ClaudeCodeNode only reads/writes ``messages``.
-    """
-
-    messages: Annotated[list[BaseMessage], add_messages]
-
-
-def _latest_human_prompt(messages: Sequence[BaseMessage]) -> str:
-    for msg in reversed(messages):
-        if isinstance(msg, HumanMessage):
-            return _block_text(msg.content)
-    # No explicit human turn: concatenate whatever text is present.
-    return "\n".join(_block_text(m.content) for m in messages).strip()
-
-
-class ClaudeCodeNode:
-    """A LangGraph node that runs `claude -p` once per invocation.
-
-    The node reads the latest human message from ``state["messages"]`` (or uses
-    ``prompt_builder(state)`` if supplied), runs Claude Code in ``cwd``, and
-    returns ``{"messages": [AIMessage(final_answer)]}`` so the ``add_messages``
-    reducer appends it to the conversation.
-
-    Construct one per distinct role/working-dir; it is safe to reuse across
-    invocations (it holds only configuration).
-    """
-
-    def __init__(
-        self,
-        *,
-        cwd: Path | str | None = None,
-        system_prompt: str | None = None,
-        model: str | None = None,
-        allowed_tools: Sequence[str] | None = None,
-        disallowed_tools: Sequence[str] | None = None,
-        skip_permissions: bool = True,
-        extra_args: Sequence[str] | None = None,
-        timeout: int | None = None,
-        log_path: Path | str | None = None,
-        prompt_builder: Callable[[ClaudeState], str] | None = None,
-    ) -> None:
-        self.cwd = cwd
-        self.system_prompt = system_prompt
-        self.model = model
-        self.allowed_tools = allowed_tools
-        self.disallowed_tools = disallowed_tools
-        self.skip_permissions = skip_permissions
-        self.extra_args = extra_args
-        self.timeout = timeout
-        self.log_path = log_path
-        self.prompt_builder = prompt_builder
-
-    def __call__(self, state: ClaudeState) -> dict[str, Any]:
-        if self.prompt_builder is not None:
-            prompt = self.prompt_builder(state)
-        else:
-            prompt = _latest_human_prompt(state.get("messages", []))
-
-        if not prompt.strip():
-            logger.warning("ClaudeCodeNode invoked with an empty prompt")
-
-        result = run_claude_p(
-            prompt,
-            cwd=self.cwd,
-            system_prompt=self.system_prompt,
-            model=self.model,
-            allowed_tools=self.allowed_tools,
-            disallowed_tools=self.disallowed_tools,
-            skip_permissions=self.skip_permissions,
-            extra_args=self.extra_args,
-            timeout=self.timeout,
-            log_path=self.log_path,
-        )
-
-        ai = AIMessage(
-            content=result.text,
-            additional_kwargs={
-                "is_error": result.is_error,
-                "timed_out": result.timed_out,
-                "returncode": result.returncode,
-                "session_id": result.session_id,
-                "num_turns": result.num_turns,
-                "total_cost_usd": result.total_cost_usd,
-                "duration_ms": result.duration_ms,
-                "usage": result.usage,
-                "model_usage": result.model_usage,
-            },
-        )
-        return {"messages": [ai]}

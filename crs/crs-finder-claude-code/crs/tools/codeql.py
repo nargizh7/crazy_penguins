@@ -76,7 +76,7 @@ _EXAMPLE_QUERY = (
 def info(db_arg=None) -> int:
     db = _resolve_db(db_arg)
     print(f"CodeQL database: {db}")
-    print(f"Language:        cpp")
+    print("Language:        cpp")
     print(f"Query pack:      {QUERY_PACK}")
     print()
     print("Start every query with `import cpp`. Example query:")

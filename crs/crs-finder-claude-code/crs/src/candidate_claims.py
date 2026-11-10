@@ -13,7 +13,12 @@ from typing import Any
 
 from crs.src.schemas import SchemaError, atomic_write_json, load_json
 
-_ASAN = re.compile(r"ERROR: AddressSanitizer: ([^\n]+)")
+# Any sanitizer runtime headline, the way CRSBench's crash_signature reads it:
+# under an `undefined` trial there is no ASan runtime, and a memory bug that
+# faults shows up as `ERROR: UndefinedBehaviorSanitizer: SEGV on unknown address`.
+# Matching only AddressSanitizer left those with no class, no location and no
+# signature, so they could neither be deduplicated nor promoted as a family.
+_ASAN = re.compile(r"ERROR: (?:Address|UndefinedBehavior|Memory|Leak|Thread)Sanitizer: ([^\n]+)")
 _ACCESS = re.compile(r"\b(READ|WRITE) of size (\d+)")
 _FRAME = re.compile(r"^#\d+\s+.*?(?P<function>[A-Za-z_~][^\s(]*)?.*?(?P<file>/src/[^:\s]+):(?P<line>\d+)", re.M)
 
@@ -46,6 +51,23 @@ def normalize_asan_class(headline: str) -> str:
     return first if "-" in first or first.isupper() else normalized
 
 
+_UBSAN_LINE = re.compile(
+    r"(?P<file>[^\s:]+):(?P<line>\d+)(?::\d+)?: runtime error: (?P<kind>[^\n]+)")
+
+
+def normalize_ubsan_kind(text: str) -> str:
+    """Slug a UBSan `runtime error:` message so equal bugs share one class.
+
+    "signed integer overflow: 9 * 65054 cannot be represented in type 'int'" ->
+    "ubsan-signed-integer-overflow". Numbers, addresses and quoted types are
+    dropped because they vary per input, not per bug.
+    """
+    head = text.strip().split(":", 1)[0]
+    head = re.sub(r"0x[0-9a-fA-F]+|-?\d+|'[^']*'", "", head)
+    words = re.findall(r"[a-z]+", head.lower())[:6]
+    return "ubsan-" + ("-".join(words) if words else "runtime-error")
+
+
 def normalize_frame(line: str) -> str:
     line = re.sub(r"^#\d+", "#N", line.strip())
     return re.sub(r"0x[0-9a-fA-F]+", "<addr>", line)
@@ -53,6 +75,7 @@ def normalize_frame(line: str) -> str:
 
 _STACK_FRAME = re.compile(
     r"#\d+\s+0x[0-9a-fA-F]+\s+in\s+(?P<function>\S+)\s+(?P<file>/src/[^:\s]+):(?P<line>\d+)")
+_RUNTIME_FRAME_PREFIX = "/src/llvm-project/"
 _STACK_SECTION = re.compile(r"\b(allocated|freed) by thread", re.I)
 _REGION = re.compile(r"is located \d+ bytes (to the left of|to the right of|inside of) \d+-byte region")
 
@@ -86,27 +109,57 @@ def _memory_region(logs: str) -> str:
 
 def parse_manifestation(logs: str) -> dict[str, Any]:
     finding = _ASAN.search(logs)
+    # UBSan (sanitizer=undefined targets) reports `file:line:col: runtime error:`
+    # with no ASan headline; it must still yield a class and a faulting location
+    # or every UBSan finding would collapse into one empty-location fallback group.
+    # When a recoverable `runtime error:` precedes a later DEADLYSIGNAL headline,
+    # the first diagnostic names the bug; the signal is its consequence.
+    ubsan = _UBSAN_LINE.search(logs)
+    if finding and ubsan and ubsan.start() < finding.start():
+        finding = None
+    elif finding:
+        ubsan = None
     access = _ACCESS.search(logs)
     project_frames = [
         normalize_frame(line) for line in logs.splitlines()
         if re.search(r"#\d+ .*?/src/", line)
     ]
     sections = _stack_sections(logs)
-    # ASan indents frames, so use the first project frame of the crash stack.
-    top = sections["crash"][0] if sections["crash"] else None
+    # ASan indents frames, so use the first project frame of the crash stack. Runtime
+    # frames (`__asan_memcpy`, `free`, libc++) also live under /src in oss-fuzz builds;
+    # they name the interceptor, so two different bugs would share one crash site.
+    crash = sections["crash"]
+    top = next((frame for frame in crash if not frame["file"].startswith(_RUNTIME_FRAME_PREFIX)),
+               crash[0] if crash else None)
     first = None if top else _FRAME.search(logs)
     if top:
         location, function = f"{top['file']}:{top['line']}", top["function"]
+    elif first:
+        location = f"{first.group('file')}:{first.group('line')}"
+        function = first.group("function") or ""
+    elif ubsan:
+        location, function = f"{ubsan.group('file')}:{ubsan.group('line')}", ""
     else:
-        location = f"{first.group('file')}:{first.group('line')}" if first else ""
-        function = first.group("function") if first and first.group("function") else ""
+        location, function = "", ""
+    if ubsan and not location.startswith(ubsan.group("file")):
+        location = f"{ubsan.group('file')}:{ubsan.group('line')}"
     site = lambda frames: f"{frames[0]['function']}@{frames[0]['file']}" if frames else ""
+    # The first frame outside the faulting file: which caller drove a shared helper.
+    caller = next((frame for frame in crash if top and frame["file"] != top["file"]
+                   and not frame["file"].startswith(_RUNTIME_FRAME_PREFIX)), None)
+    if finding:
+        sanitizer_class = normalize_asan_class(finding.group(1))
+    elif ubsan:
+        sanitizer_class = normalize_ubsan_kind(ubsan.group("kind"))
+    else:
+        sanitizer_class = ""
     return {
-        "sanitizer_class": normalize_asan_class(finding.group(1)) if finding else "",
+        "sanitizer_class": sanitizer_class,
         "access_type": access.group(1) if access else "",
         "access_size": int(access.group(2)) if access else None,
         "faulting_location": location,
         "faulting_function": function,
+        "caller_site": f"{caller['file']}:{caller['line']}" if caller else "",
         "project_frames": project_frames,
         # Steering-only context (R-31); replay_signature never reads these keys.
         "call_path": [frame["function"] for frame in sections["crash"][:4]],
@@ -117,18 +170,40 @@ def parse_manifestation(logs: str) -> dict[str, Any]:
 
 
 def replay_signature(manifestation: dict[str, Any], harness: str) -> dict[str, Any] | None:
+    """One submission identity per crash *site*, not per call path.
+
+    CRSBench matches a PoV to a CPV by patch replay (crash on the base build, not
+    on the all-patched build, crash on the build that keeps only CPV N), never by
+    stack frames. Two inputs that fault at the same sanitizer class and file:line
+    therefore get the same verdict whatever route led there; the second one can
+    only be a neutral duplicate or one more inaccurate PoV. The sqlite3 runs
+    submitted up to ten call-path variants of pre-existing JSON/zipfile bugs and
+    the accuracy multiplier fell to 0.32-0.38. The digest covers the site and the
+    access direction; frames and access size remain in the payload as evidence.
+
+    The first caller in another file is part of the identity too. Real CPVs fault in
+    shared helpers (freerdp cpv_0 in Stream_Read, libexif cpv_0 in exif_get_slong) that
+    other bugs also reach, and the patch for each is in its caller. Over the 21 past
+    sqlite3 crash logs this gives the same 8 identities as the site alone, because an
+    amalgamation's routes stay in one file. The promoter caps routes per site.
+    """
     if not manifestation.get("sanitizer_class") or not manifestation.get("project_frames"):
         return None
-    payload = {
+    identity = {
         "harness": harness,
         "sanitizer_class": manifestation["sanitizer_class"],
         "faulting_location": manifestation.get("faulting_location", ""),
         "access_type": manifestation.get("access_type", ""),
+    }
+    if manifestation.get("caller_site"):
+        identity["caller_site"] = manifestation["caller_site"]
+    digest = hashlib.sha256(repr(sorted(identity.items())).encode()).hexdigest()
+    return {
+        "digest": digest,
+        **identity,
         "access_size": manifestation.get("access_size"),
         "project_frames": manifestation["project_frames"],
     }
-    digest = hashlib.sha256(repr(sorted(payload.items())).encode()).hexdigest()
-    return {"digest": digest, **payload}
 
 
 def _hypotheses(claim: dict[str, Any]) -> list[dict[str, Any]]:

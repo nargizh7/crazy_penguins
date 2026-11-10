@@ -28,5 +28,10 @@ below in order.
    - Crashes: write the candidate and its `.claim.json` claim sidecar through the
      private candidate interface.
 
+When reach_record or blocking_hypotheses are present in the task packet, use them
+as starting evidence. Reason about why prior inputs failed to satisfy the
+blocking condition — do not re-derive the frontier from scratch. Construct the
+smallest byte change that satisfies the unsatisfied condition.
+
 Never stop or restart fuzzers, edit Python-owned state, declare a duplicate, or
 decide that a candidate is valid.

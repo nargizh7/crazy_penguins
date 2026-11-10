@@ -1,8 +1,13 @@
-# Dual-provider routes behind one evaluator-owned LiteLLM budget:
-# - DeepSeek-V4.1-Flash uses the team's private DeepSeek API key.
-# - GLM uses the organizer gateway/key.
+# Provider routes behind one evaluator-owned LiteLLM budget:
+# - DeepSeek-V4.1-Flash (every lane) uses the team's private DeepSeek API key.
+# - claude-sonnet-4-6 is the bounded stronger-model escalation route (reached-but-
+#   uncrashed code only; capped by CRS_MODEL_BUDGET_CAPS), served via the organizer
+#   gateway on the anthropic/ endpoint so Claude Code tool histories are preserved.
+# - GLM stays priced for optional diversity but no lane routes to it.
 # Finder/Patcher containers talk only to this internal proxy; they never receive
-# either upstream credential directly.
+# either upstream credential directly. Budget is enforced by LiteLLM: each call's
+# spend is computed from the model_info prices below and read back via /key/info,
+# so every served model MUST carry a price here or its spend reads $0.
 #
 # PRICES = real Z.ai list prices (2026-09-30), so CRC-Evaluate's LiteLLM accounting
 # meters each $50 trial against what we actually pay (organizer requirement: prices
@@ -30,6 +35,23 @@ model_list:
       cache_read_input_token_cost: 0.000000006
       cache_creation_input_token_cost: 0.0000003
       output_cost_per_token: 0.0000012
+
+  # Stronger-model escalation (CRS_MODEL_ESCALATION). Routed through the organizer
+  # gateway on the anthropic/ endpoint (verified: the gateway accepts x-api-key on
+  # /v1/messages and returns Anthropic usage, so LiteLLM meters it). Prices are the
+  # standard Claude Sonnet list as a conservative ceiling ($3/M input, $15/M output,
+  # $3.75/M cache write, $0.30/M cache read); verify against the gateway's own rates.
+  # A per-model cap (CRS_MODEL_BUDGET_CAPS=claude:0.4) keeps it to <=40% of the $50.
+  - model_name: claude-sonnet-4-6
+    litellm_params:
+      model: anthropic/claude-sonnet-4-6
+      api_base: os.environ/LITELLM_UPSTREAM_BASE_URL
+      api_key: os.environ/LITELLM_UPSTREAM_API_KEY
+    model_info:
+      input_cost_per_token: 0.000003
+      cache_read_input_token_cost: 0.0000003
+      cache_creation_input_token_cost: 0.00000375
+      output_cost_per_token: 0.000015
 
   - model_name: zai-org/GLM-5.3
     litellm_params:

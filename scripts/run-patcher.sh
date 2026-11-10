@@ -223,6 +223,9 @@ case "$AUTH_MODE" in
     # inherited legacy token from bypassing the configured proxy.
     unset CLAUDE_CODE_OAUTH_TOKEN
     load_litellm_upstream_env "$ROOT"
+    # Qualification Patcher probes DeepSeek, then can escalate to organizer GLM.
+    [[ -n "${DEEPSEEK_API_BASE_URL:-}" ]] || die 'DEEPSEEK_API_BASE_URL is required for LiteLLM mode'
+    [[ -n "${DEEPSEEK_API_KEY:-}" ]] || die 'DEEPSEEK_API_KEY is required for LiteLLM mode'
     [[ -n "${LITELLM_UPSTREAM_BASE_URL:-}" ]] || die 'LITELLM_UPSTREAM_BASE_URL is required for LiteLLM mode'
     [[ -n "${LITELLM_UPSTREAM_API_KEY:-}" ]] || die 'LITELLM_UPSTREAM_API_KEY is required for LiteLLM mode'
     ;;

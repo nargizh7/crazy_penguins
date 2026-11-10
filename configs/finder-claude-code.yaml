@@ -5,7 +5,7 @@ oss_crs_infra:
   cpuset: "0-15"
   memory: "64G"
 
-# LiteLLM profile: private DeepSeek first, organizer GLM escalation.
+# Finder routes DeepSeek through the evaluator's LiteLLM proxy (the profile still offers GLM).
 llm_config:
   litellm:
     mode: internal
@@ -20,35 +20,39 @@ crs-finder-claude-code:
   memory: "64G"
   llm_budget: 50
   additional_env:
-    ANTHROPIC_MODEL: zai-org/GLM-5.3
-    CLAUDE_CODE_SUBAGENT_MODEL: zai-org/GLM-5.3
-    ANTHROPIC_DEFAULT_OPUS_MODEL: zai-org/GLM-5.3
-    ANTHROPIC_DEFAULT_SONNET_MODEL: zai-org/GLM-5.3
-    ANTHROPIC_DEFAULT_HAIKU_MODEL: zai-org/GLM-5.3
-    # All three GLM tiers are billed identically (probe-confirmed 2026-09-30),
-    # so model choice is about quality and rate-limit load, not cost. The
-    # bug-finding brains (reasoning, offensive, the driver) run on the most
-    # capable GLM-5.3. The high-volume seed GENERATOR lane runs on GLM-5.1 so its
-    # many rapid requests land on a *different* rate-limit counter than 5.3 —
-    # spreading load so neither model group throttles under ~16 parallel workers.
-    # GLM-5.1 is also the fallback / "change tack" rotation lane, so a stuck or
-    # throttled 5.3 lane retries on a different served model. GLM-5.2 was dropped
-    # entirely (its only purpose was cost tiering, which saves nothing here).
-    CRS_MODEL_GENERATOR: zai-org/GLM-5.1
-    CRS_MODEL_GENERATOR_FIX: zai-org/GLM-5.3
-    CRS_MODEL_REASONING: zai-org/GLM-5.3
-    CRS_MODEL_OFFENSIVE: zai-org/GLM-5.3
-    CRS_MODEL_FALLBACK: zai-org/GLM-5.1
-    CRS_MODEL_ROTATION: zai-org/GLM-5.1
-    CRS_MODEL_CASCADE: "true"
+    # Stall stop: end the trial after 3 hours with no newly submitted PoV.
+    # Must match oss-crs/crs.yaml, which is what evaluator runs read. In the
+    # archived DeepSeek runs 46 of 47 first CPVs came by 3 h and every later CPV
+    # within 1.6 h of the previous one; 8 benchmarks with Patchers fit 48 h.
+    CRS_STALL_STOP_HOURS: "3"
+    # DeepSeek V4.1-Flash runs every lane. Every CPV found in the archived runs
+    # came from DeepSeek or the fuzzer; GLM sessions almost never succeeded
+    # (graded libexif 0 of 130+, V7/V8 0 of 14 per run), had no prompt caching and
+    # made malformed tool calls. Claude Code is the agent harness, not a model here.
+    ANTHROPIC_MODEL: deepseek/deepseek-v4.1-flash
+    CLAUDE_CODE_SUBAGENT_MODEL: deepseek/deepseek-v4.1-flash
+    ANTHROPIC_DEFAULT_OPUS_MODEL: deepseek/deepseek-v4.1-flash
+    ANTHROPIC_DEFAULT_SONNET_MODEL: deepseek/deepseek-v4.1-flash
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: deepseek/deepseek-v4.1-flash
+    CRS_MODEL_GENERATOR: deepseek/deepseek-v4.1-flash
+    CRS_MODEL_GENERATOR_FIX: deepseek/deepseek-v4.1-flash
+    CRS_MODEL_REASONING: deepseek/deepseek-v4.1-flash
+    CRS_MODEL_OFFENSIVE: deepseek/deepseek-v4.1-flash
+    CRS_MODEL_FALLBACK: deepseek/deepseek-v4.1-flash
+    CRS_MODEL_ROTATION: deepseek/deepseek-v4.1-flash
+    # The cheap-to-strong cascade needs two models; with one it only re-runs tasks.
+    CRS_MODEL_CASCADE: "false"
     CRS_MODEL_CHEAP: deepseek/deepseek-v4.1-flash
-    CRS_MODEL_CHEAP_ATTEMPT_SECONDS: "900"
-    CRS_MODEL_ESCALATION_RESERVE_SECONDS: "14100"
-    CRS_MODEL_CHEAP_COST_FRACTION: "0.20"
+    # No fixed money share, time reserve or attempt cap: crs/src/allocator.py
+    # paces spend to the time left and moves money toward the lanes and tiers
+    # that measurably yield progress per dollar.
+    # Match the per-token prices in configs/litellm-config.yaml. The gateway's
+    # /key/info spend remains authoritative when available.
     CRS_MODEL_CHEAP_INPUT_COST_PER_TOKEN: "0.0000003"
     CRS_MODEL_CHEAP_CACHE_READ_COST_PER_TOKEN: "0.000000006"
     CRS_MODEL_CHEAP_CACHE_WRITE_COST_PER_TOKEN: "0.0000003"
     CRS_MODEL_CHEAP_OUTPUT_COST_PER_TOKEN: "0.0000012"
+    # The evaluator's LiteLLM key budget (the one hard wall), not a tuning knob.
     CRS_COST_CEILING_USD: "50"
     CLAUDE_CODE_EFFORT_LEVEL: high
     CLAUDE_CODE_ALWAYS_ENABLE_EFFORT: "1"

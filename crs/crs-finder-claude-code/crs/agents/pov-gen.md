@@ -32,6 +32,11 @@ actually violated so it can be fixed.
    actually shows. Report raw evidence paths and remaining uncertainty, then
    return.
 
+When vuln_hints are present in the task packet, focus your hypothesis on the
+indicated vulnerability class (e.g. buffer overflow via unbounded copy, integer
+truncation at cast, use-after-free). These hints are computed from static
+pattern density in the area's source files.
+
 Propose useful non-crashing seeds privately. Never change fuzzer lifecycle,
 shared corpus, or the ledger. Do not decide whether a crash is valid — the Python
 replay gate owns that.

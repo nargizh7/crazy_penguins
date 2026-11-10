@@ -5,7 +5,7 @@ oss_crs_infra:
   cpuset: "0-15"
   memory: "64G"
 
-# LiteLLM profile: private DeepSeek first, organizer GLM escalation.
+# LiteLLM profile: private DeepSeek for every Patcher attempt.
 llm_config:
   litellm:
     mode: internal
@@ -20,20 +20,15 @@ crs-patcher-claude-code:
   memory: "64G"
   llm_budget: 50
   additional_env:
-    ANTHROPIC_MODEL: zai-org/GLM-5.3
-    CLAUDE_CODE_SUBAGENT_MODEL: zai-org/GLM-5.3
-    ANTHROPIC_DEFAULT_OPUS_MODEL: zai-org/GLM-5.3
-    ANTHROPIC_DEFAULT_SONNET_MODEL: zai-org/GLM-5.3
-    ANTHROPIC_DEFAULT_HAIKU_MODEL: zai-org/GLM-5.3
-    # Bounded cheap-first generation with a distinct-model escalation chain.
-    # Attempt 1 = DeepSeek (cheap probe); attempt 2 = GLM-5.3; attempt 3 =
-    # GLM-5.1, each carrying the prior attempt's gate failure. A throttled or
-    # unproductive GLM-5.3 attempt thus escalates to a DIFFERENT model instead of
-    # re-running the same one. Every model listed must appear in required_llms.
-    PATCHER_MODELS: "deepseek/deepseek-v4.1-flash,zai-org/GLM-5.3,zai-org/GLM-5.1"
-    # Pre-flight model canary: probe each distinct model once (short timeout) so a
-    # dead model is skipped before a full attempt is spent on it. Fail-safe and
-    # budget-bounded; disable with PATCHER_MODEL_CANARY=false.
+    ANTHROPIC_MODEL: deepseek/deepseek-v4.1-flash
+    CLAUDE_CODE_SUBAGENT_MODEL: deepseek/deepseek-v4.1-flash
+    ANTHROPIC_DEFAULT_OPUS_MODEL: deepseek/deepseek-v4.1-flash
+    ANTHROPIC_DEFAULT_SONNET_MODEL: deepseek/deepseek-v4.1-flash
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: deepseek/deepseek-v4.1-flash
+    # Every generation attempt uses the same DeepSeek route. Keep the existing
+    # retry and verification policy; there is no cross-provider escalation.
+    PATCHER_MODELS: "deepseek/deepseek-v4.1-flash"
+    # A single configured model needs no multi-model canary.
     PATCHER_MODEL_CANARY: "true"
     PATCHER_PROBE_SECONDS: "60"
     PATCHER_CHEAP_ATTEMPT_SECONDS: "600"

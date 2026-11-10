@@ -49,6 +49,8 @@ _AFL_ENV = {
     "AFL_SYNC_TIME": "1",
     "AFL_FAST_CAL": "1",
     "AFL_IMPORT_FIRST": "1",
+    "AFL_DISABLE_TRIM": "1",
+    "AFL_EXPAND_HAVOC_NOW": "1",
 }
 
 
@@ -228,23 +230,63 @@ def _collect_crashes(harness: str, pov_out: Path) -> int:
     return sum(1 for _ in pov_out.glob(f"afl-{_slug(harness)}-*")) if pov_out.is_dir() else 0
 
 
-def _sync_queue_to_corpus(harness: str) -> None:
-    """Fold AFL's discovered queue into the shared corpus (content-deduped)."""
-    corpus = corpus_dir(harness)
-    seen = {p.name for p in corpus.iterdir() if p.is_file()}
-    for qdir in _out_dir(harness).glob("*/queue"):
-        for f in qdir.glob("id:*"):
+def new_queue_entries(harness: str, seen: set[str], limit: int = 300) -> list[Path]:
+    """AFL queue files not yet handed to the corpus pipeline, newest batch first.
+
+    Entries are no longer copied straight into the shared corpus: that is how the
+    v3 pcre2 corpus reached 59,639 files in twelve minutes and every merge and
+    coverage replay died of memory. The supervisor stages these through the
+    corpus manager, whose screening and coverage merge keep only useful inputs.
+    `seen` holds content hashes already staged and is updated in place.
+    """
+    out: list[Path] = []
+    for qdir in sorted(_out_dir(harness).glob("*/queue")):
+        for f in sorted(qdir.glob("id:*")):
+            if len(out) >= limit:
+                return out
             try:
                 data = f.read_bytes()
             except OSError:
                 continue
-            h = hashlib.sha1(data).hexdigest()
-            if h not in seen and data:
-                (corpus / h).write_bytes(data)
-                seen.add(h)
+            if not data:
+                continue
+            digest = hashlib.sha1(data).hexdigest()
+            if digest in seen:
+                continue
+            seen.add(digest)
+            out.append(f)
+    return out
 
 
 # --- lifecycle --------------------------------------------------------------
+def select_fuzz_binary(build_dir: Path, harness: str, plain: Path) -> Path | None:
+    """`<harness>.bugpass` when the afl-build produced it and it is runnable, else None.
+
+    Gated by CRS_AFL_BUGPASS (default on). The variant carries the AFL++ 5.x
+    bug-pass instrumentation; it is only ever produced next to a successful plain
+    build, so falling back to `plain` is always safe.
+    """
+    if os.environ.get("CRS_AFL_BUGPASS", "1").lower() in {"0", "false", "no"}:
+        return None
+    candidate = Path(build_dir) / f"{harness}.bugpass"
+    try:
+        if candidate.is_file() and os.access(candidate, os.X_OK) and candidate.stat().st_size > 0:
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
+def cmplog_level_flags(bugpass: bool) -> list[str]:
+    """CmpLog options for the main instance.
+
+    `2AT` is AFL++'s own recommendation (larger files, arithmetic and
+    transformational solving). `M` (5.x) favours barely-passed comparisons and
+    only means something with the SLACK-instrumented bug-pass binary.
+    """
+    return ["-l", "2ATM" if bugpass else "2AT"]
+
+
 def start(harness: str, *, build_dir=None, dict_path=None,
           pov_out: Path = POV_DEFAULT, extra=None) -> int:
     pov_out = candidate_output(harness, pov_out)
@@ -267,6 +309,10 @@ def start(harness: str, *, build_dir=None, dict_path=None,
                 "— did the afl-build phase run?")
         afl = Path(which)
     hb = require_harness(bd, harness)
+    # AFL++ 5.x bug-pass variant (see builder/build_afl): same harness with extra
+    # fitness signal for size arithmetic and tight comparisons. Preferred when
+    # the build produced it; the plain binary is the fallback.
+    bugpass = select_fuzz_binary(bd, harness, hb)
     corpus = corpus_dir(harness)
     corpus.mkdir(parents=True, exist_ok=True)
     pov_out.mkdir(parents=True, exist_ok=True)
@@ -288,6 +334,10 @@ def start(harness: str, *, build_dir=None, dict_path=None,
                  "ASAN_OPTIONS": _merge_opts(os.environ.get("ASAN_OPTIONS", ""),
                                              abort_on_error="1", symbolize="0"),
                  "PATH": f"{bd}:{os.environ.get('PATH', '')}"}
+    # Without abort_on_error a fatal UBSan report is a plain exit(1), which AFL
+    # records as a normal run (base-runner sets UBSAN_OPTIONS without it).
+    child_env["UBSAN_OPTIONS"] = _merge_opts(os.environ.get("UBSAN_OPTIONS", ""),
+                                             abort_on_error="1", halt_on_error="1", symbolize="0")
     if os.environ.get("MSAN_OPTIONS"):
         child_env["MSAN_OPTIONS"] = _merge_opts(os.environ["MSAN_OPTIONS"],
                                                 exit_code="86", symbolize="0")
@@ -299,6 +349,10 @@ def start(harness: str, *, build_dir=None, dict_path=None,
     afl_cpus = configured_cpus("CRS_AFL_CPUSET", split_cpus()[1])
     cmplog = bd / f"{harness}.cmplog"
     cmplog_enabled = cmplog.is_file() and os.access(cmplog, os.X_OK)
+    if not cmplog_enabled:
+        print(f"[crs-afl] WARNING: no .cmplog binary for {harness} — comparison "
+              "logging disabled; protocol string comparisons will be opaque to AFL",
+              file=sys.stderr)
     pids = []
     for i, cpu in enumerate(afl_cpus):
         name = "main" if i == 0 else f"sec{i}"
@@ -306,6 +360,7 @@ def start(harness: str, *, build_dir=None, dict_path=None,
         cmd = [str(afl), "-i", str(corpus), "-o", str(out), role, name, "-m", "none"]
         if i == 0 and cmplog_enabled:
             cmd += ["-c", str(cmplog)]
+            cmd += cmplog_level_flags(bugpass is not None)
         if os.environ.get('CRS_FUZZ_SEED'):
             from crs.src.limits import env_int
             seed = env_int('CRS_FUZZ_SEED', 1, 1, 2147483647)
@@ -314,7 +369,10 @@ def start(harness: str, *, build_dir=None, dict_path=None,
             cmd += ["-x", str(dict_path)]
         if extra:
             raise ValueError("AFL output and instance flags are managed by crs-afl")
-        cmd += ["--", str(hb)]  # oss-fuzz aflpp driver: persistent/stdin, no @@
+        # Only the main instance takes the bug-pass binary: it ran about half as fast
+        # as the plain build on libexif, so the secondaries keep raw throughput.
+        target = bugpass if bugpass is not None and i == 0 else hb
+        cmd += ["--", str(target)]  # oss-fuzz aflpp driver: persistent/stdin, no @@
         log = open(_inst_log(harness, name), "ab")
         proc = subprocess.Popen([str(c) for c in cmd], stdout=log, stderr=log,
                                 stdin=subprocess.DEVNULL, start_new_session=True,
@@ -339,8 +397,9 @@ def add_seeds(harness: str, candidate) -> int:
     """Inject `candidate` seeds into the live campaign via the AFL sync queue.
 
     Drops the files into the campaign's `inject/queue/`; the running `-M main`
-    instance imports them on its next sync (~1 min, AFL_SYNC_TIME). Also folds
-    them into the shared corpus (deduped) for reuse / the next start.
+    instance imports them on its next sync (~1 min, AFL_SYNC_TIME). The shared
+    corpus is owned by the libFuzzer coverage merge (`crs-fuzz add-seeds`), which
+    the controller runs on the same inputs, so nothing is written there directly.
     """
     cand = Path(candidate)
     if not cand.is_dir():
@@ -350,9 +409,6 @@ def add_seeds(harness: str, candidate) -> int:
 
     q = _inject_queue(harness)
     q.mkdir(parents=True, exist_ok=True)
-    corpus = corpus_dir(harness)
-    corpus.mkdir(parents=True, exist_ok=True)
-    seen = {p.name for p in corpus.iterdir() if p.is_file()}
     n = sum(1 for _ in q.glob("id:*"))
     added = 0
     for f in sorted(cand.rglob("*")):
@@ -367,10 +423,6 @@ def add_seeds(harness: str, candidate) -> int:
         (q / f"id:{n:06d}").write_bytes(data)
         n += 1
         added += 1
-        h = hashlib.sha1(data).hexdigest()
-        if h not in seen:
-            (corpus / h).write_bytes(data)
-            seen.add(h)
 
     if running:
         print(f"[crs-afl] add-seeds {harness}: injected {added} seed(s) into the sync "
@@ -385,10 +437,6 @@ def status(harness: str, *, pov_out: Path = POV_DEFAULT) -> int:
     pov_out = candidate_output(harness, pov_out)
     corpus = corpus_dir(harness)
     crashes = _collect_crashes(harness, pov_out)
-    # Fold AFL's discoveries into the shared corpus on every poll (not just stop),
-    # so newly-found seeds reach the seed exchange (auto-submitted from the corpus)
-    # and cross-pollinate crs-fuzz during a long-running campaign.
-    _sync_queue_to_corpus(harness)
     state = _read_state(harness)
     if not state:
         print(f"[crs-afl] {harness}: no AFL campaign running. "
@@ -422,7 +470,6 @@ def stop(harness: str, *, pov_out: Path = POV_DEFAULT) -> int:
         _kill_group(p)
     _pidfile(harness).unlink(missing_ok=True)
     crashes = _collect_crashes(harness, pov_out)
-    _sync_queue_to_corpus(harness)
     elapsed = time.time() - state.get("started", time.time())
     print(f"[crs-afl] stopped {harness} ({len(pids)} instance(s)) after {elapsed:.0f}s; "
           f"corpus={_count(corpus_dir(harness))}, crashes={crashes} (in {pov_out}).")

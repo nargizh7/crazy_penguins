@@ -4,17 +4,25 @@ from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parent.parent / "playbooks"
 _RULES = (
-    ("heap-overflow", ("heap-buffer-overflow", "heap overflow")),
+    ("heap-overflow", ("heap-buffer-overflow", "heap overflow", "oob write", "out-of-bound")),
     ("stack-overflow", ("stack-buffer-overflow", "stack overflow")),
     ("global-overflow", ("global-buffer-overflow", "global overflow")),
     ("use-after-free", ("use-after-free", "uaf")),
     ("double-free", ("double-free",)),
     ("invalid-free", ("invalid-free", "bad-free")),
+    ("null-deref", ("null", "nullptr", "null pointer", "segv on unknown", "null deref")),
     ("integer-overflow", ("integer overflow", "undersized alloc", "allocation-copy")),
     ("signed-unsigned", ("signed", "unsigned", "conversion")),
+    ("off-by-one", ("off-by-one", "off by one", "fence-post", "fencepost")),
     ("length-mismatch", ("length mismatch", "length-field", "input-length")),
     ("negative-size", ("negative size",)),
     ("memcpy-overlap", ("overlap",)),
+    ("type-confusion", ("type confusion", "type-confusion", "tagged union", "variant")),
+    ("resource-exhaustion", ("timeout", "redos", "catastrophic backtrack", "infinite loop", "resource exhaust", "denial of service")),
+    ("format-string", ("format string", "printf", "format-string")),
+    ("assertion-abort", ("abort", "assert", "sigabrt", "reachable assert")),
+    ("divide-by-zero", ("divide by zero", "division by zero", "divide-by-zero")),
+    ("uninitialized-read", ("uninitialized", "uninit", "msan")),
     ("stateful-lifetime", ("stateful", "second-call", "ownership")),
 )
 

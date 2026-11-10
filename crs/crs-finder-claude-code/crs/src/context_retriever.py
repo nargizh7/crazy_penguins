@@ -20,8 +20,12 @@ class SourceContextRetriever:
         self.max_bytes = env_int("CRS_WORKER_SOURCE_CONTEXT_BYTES", 32768, 1024, 131072)
         self.max_files = env_int("CRS_WORKER_SOURCE_CONTEXT_FILES", 3, 1, 10)
         self.lines_each = env_int("CRS_WORKER_SOURCE_CONTEXT_LINES", 160, 20, 500)
-        self.max_source_file_bytes = env_int("CRS_SOURCE_READ_MAX_BYTES", 2 * 1024 * 1024,
-                                             1024, 16 * 1024 * 1024)
+        # Amalgamations (sqlite3.c ~9 MB) must be readable: a 2 MiB default made
+        # _resolve reject them, so a worker aimed at that area got no source at
+        # all. Only bounded snippets reach the prompt (max_bytes), so the file
+        # size only governs the line cache, not the context payload.
+        self.max_source_file_bytes = env_int("CRS_SOURCE_READ_MAX_BYTES", 16 * 1024 * 1024,
+                                             1024, 64 * 1024 * 1024)
         self._cache: dict[tuple, list[str]] = {}
         self.cache_hits = 0
         self.cache_misses = 0

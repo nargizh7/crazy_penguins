@@ -55,10 +55,9 @@ Usage: scripts/run-benchmark-campaign.sh --benchmark NAME [options]
   --resource-profile PROFILE
                      local (default): fit the generated run config to Docker's
                      available CPUs and 80% of its memory; official: use 16 CPUs / 64G
-  --auth-mode MODE   litellm (default and only mode): team API key + proxy from
-                     the root .env (LITELLM_UPSTREAM_BASE_URL/LITELLM_UPSTREAM_API_KEY).
-                     OAuth was removed (GLM-only). Models and CRS env come from
-                     configs/{finder,patcher}-claude-code.yaml.
+  --auth-mode MODE   litellm (default and only mode): DeepSeek plus organizer
+                     GLM credentials from the root .env. Models and CRS env come
+                     from configs/{finder,patcher}-claude-code.yaml.
   --allow-high-harness-count
                      Required to proceed past the high-harness-count guard
                      (see below); without it the script aborts instead of
@@ -246,8 +245,16 @@ if [ ! -f "$EVALUATOR_DIR/$FINDER_CFG" ] || { [ "$SKIP_PATCHER" -ne 1 ] && [ ! -
   HARNESSES_CSV="$(uv run python -c \
     'import sys,yaml; m=yaml.safe_load(open(sys.argv[1])); print(",".join(h["name"] for h in m["harness_files"]))' \
     "benchmarks/$BENCHMARK/.aixcc/meta.yaml" 2>>"$LOG_DIR/generate-config.log")"
+  # Fourth queue column = trial sanitizer(s). gen-configs.sh honors it; without
+  # it every trial is `address`. The qualification set runs pcre2 under
+  # `undefined` only, so an address-only trial measures a run the organizer
+  # never scores (v3 pcre2 found cpv_0/cpv_1 and could not have found cpv_2).
+  SANITIZERS_CSV="$(uv run python "$SOLUTION_DIR/scripts/benchmark-sanitizers.py" "$BENCHMARK" \
+    --qualification-set "${QUALIFICATION_SET:-$EVALUATOR_DIR/.run/team-crazy-penguins/qualification_set.tsv}" \
+    --meta "benchmarks/$BENCHMARK/.aixcc/meta.yaml" --explain 2>>"$LOG_DIR/generate-config.log" || echo address)"
+  log "Trial sanitizers for $BENCHMARK: $SANITIZERS_CSV"
   grep -Eq "^${BENCHMARK}[[:space:]]" .run/sanity/queue.tsv || \
-    printf '%s\t%s\t%s\n' "$BENCHMARK" "$MODE" "$HARNESSES_CSV" >> .run/sanity/queue.tsv
+    printf '%s\t%s\t%s\t%s\n' "$BENCHMARK" "$MODE" "$HARNESSES_CSV" "$SANITIZERS_CSV" >> .run/sanity/queue.tsv
   ./scripts/run-queue/gen-configs.sh "$BENCHMARK" >>"$LOG_DIR/generate-config.log" 2>&1
   perl -0pi -e 's/CLAUDE_CODE_OAUTH_TOKEN: ""/CLAUDE_CODE_OAUTH_TOKEN: "\${CLAUDE_CODE_OAUTH_TOKEN}"/g' \
     ".run/sanity/team-01/finder-$BENCHMARK.yaml" ".run/sanity/team-01/patcher-$BENCHMARK.yaml" \
@@ -430,12 +437,14 @@ if [ "$AUTH_MODE" = oauth ]; then
 else
   # A missing key or a model the proxy does not serve fails every LLM call; check
   # both before spending hours on builds. The key itself is never printed.
+  # --cache verifies prompt caching is live on every primary Claude route and
+  # rejects a Claude route left on the cache-losing openai/ path (the V6 blow-up).
   uv run --project "$EVALUATOR_DIR" python "$SOLUTION_DIR/scripts/check-llm-endpoint.py" \
-    "$SOLUTION_DIR/configs/litellm-config.yaml" >>"$LOG_DIR/preflight.log" 2>&1 || {
-    log "FATAL: LLM endpoint preflight failed; see $LOG_DIR/preflight.log"
+    --cache "$SOLUTION_DIR/configs/litellm-config.yaml" >>"$LOG_DIR/preflight.log" 2>&1 || {
+    log "FATAL: LLM endpoint preflight failed (reachability, route, or caching); see $LOG_DIR/preflight.log"
     exit 1
   }
-  log "Preflight OK: API endpoint reachable and serves every configured model"
+  log "Preflight OK: endpoint reachable, every model served, caching live on the primary routes"
 
   # The internal LiteLLM proxy container reads the EVALUATOR clone's own .env, not
   # ours. If that file still holds the example placeholder (your-litellm:4000), the
@@ -456,28 +465,21 @@ def read_env(p):
             if len(v)>=2 and v[0]==v[-1] and v[0] in "\"'": v=v[1:-1]
             d[m.group(1)]=v
     return d
-required=("LITELLM_UPSTREAM_BASE_URL","LITELLM_UPSTREAM_API_KEY")
-optional=("DEEPSEEK_API_BASE_URL","DEEPSEEK_API_KEY")
+# The improved Finder uses DeepSeek; the qualification Patcher can use GLM.
+required=("DEEPSEEK_API_BASE_URL","DEEPSEEK_API_KEY",
+          "LITELLM_UPSTREAM_BASE_URL","LITELLM_UPSTREAM_API_KEY")
 sol=read_env(os.path.join(os.environ["SOLUTION_DIR"],".env"))
 bad=lambda v: (not v) or ("your-litellm" in v) or v.startswith("replace-with")
 if any(bad(sol.get(k,"")) for k in required):
-    print("solution .env upstream creds missing or placeholder"); sys.exit(1)
-present=[not bad(sol.get(k,"")) for k in optional]
-if any(present) and not all(present):
-    print("solution .env must set both DEEPSEEK_API_BASE_URL and DEEPSEEK_API_KEY"); sys.exit(1)
-keys=required + (optional if all(present) else ())
+    print("solution .env DeepSeek or organizer LiteLLM creds missing or placeholder"); sys.exit(1)
+keys=required
 ce=pathlib.Path(os.environ["EVALUATOR_DIR"],".env")
 lines=ce.read_text(errors="replace").splitlines() if ce.is_file() else []
 seen=set(); out=[]
-all_names=required+optional
 for line in lines:
     m=re.match(r"\s*(?:export\s+)?([A-Z_]+)\s*=", line)
     if m and m.group(1) in keys:
         out.append(f"{m.group(1)}={sol[m.group(1)]}"); seen.add(m.group(1))
-    elif m and m.group(1) in all_names:
-        # Remove a stale optional provider credential when it is no longer in
-        # the solution .env; never silently reuse an old private key.
-        continue
     else:
         out.append(line)
 for k in keys:
@@ -632,7 +634,7 @@ push_stage() {
 }
 
 # ---------------------------------------------------------------- stage 1+2
-log "=== Stage 1/4: Finder run (streaming to finder-run.log) ==="
+log "=== Stage 1/5: Finder run (streaming to finder-run.log) ==="
 cd "$EVALUATOR_DIR" || exit 1
 bash "$SCRIPT_DIR/archive-failed-trials.sh" \
   "$RESULTS/$FINDER_EXP/team-01-finder/$BENCHMARK/$HARNESS" "$STAMP" \
@@ -647,7 +649,7 @@ FINDER_VERDICT="$(verify_finder)"
 log "Finder verdict: $FINDER_VERDICT"
 fail_reason "$FINDER_VERDICT" finder
 
-log "=== Stage 2/4: push Finder evidence ==="
+log "=== Stage 2/5: push Finder evidence ==="
 push_stage finder "$FINDER_EXP"
 
 # ---------------------------------------------------------------- stage 3+4
@@ -661,7 +663,7 @@ case "$FINDER_VERDICT" in
       PATCHER_VERDICT="SKIPPED $PATCHER_CFG does not exist (generate it, see README block 3)"
       log "$PATCHER_VERDICT"
     else
-      log "=== Stage 3/4: Patcher run (streaming to patcher-run.log) ==="
+      log "=== Stage 3/5: Patcher run (streaming to patcher-run.log) ==="
       cd "$EVALUATOR_DIR" || exit 1
       bash "$SCRIPT_DIR/archive-failed-trials.sh" \
         "$RESULTS/$PATCHER_EXP/team-01-patcher/$BENCHMARK/$HARNESS" "$STAMP" \
@@ -678,7 +680,7 @@ case "$FINDER_VERDICT" in
       PATCHER_VERDICT="$(verify_patcher)"
       log "Patcher verdict: $PATCHER_VERDICT"
 
-      log "=== Stage 4/4: push Patcher evidence ==="
+      log "=== Stage 4/5: push Patcher evidence ==="
       push_stage patcher "$PATCHER_EXP"
     fi
     ;;
@@ -688,6 +690,43 @@ case "$FINDER_VERDICT" in
     ;;
 esac
 fail_reason "$PATCHER_VERDICT" patcher
+
+# ------------------------------------------------------------------ stage 5
+log "=== Stage 5/5: auto-update both README tables ==="
+# Two tables are kept current from this run: (1) the detailed "Benchmarks —
+# Finder and Patcher status" row, rewritten from the live trial artifacts by
+# record-run.py; (2) the "Test runs (ledger)" row, appended with per-metric
+# source links from the collected submissions/ evidence by append-ledger-row.py.
+cd "$SOLUTION_DIR" || exit 1
+uv run --project "$EVALUATOR_DIR" python scripts/record-run.py \
+    --benchmark "$BENCHMARK" --apply >>"$LOG_DIR/readme-update.log" 2>&1 \
+  && log "Benchmarks table row updated" \
+  || log "WARN: Benchmarks table update failed; see readme-update.log"
+uv run --project "$EVALUATOR_DIR" python scripts/append-ledger-row.py \
+    --benchmark "$BENCHMARK" --finder-verdict "$FINDER_VERDICT" \
+    --patcher-verdict "$PATCHER_VERDICT" --readme README.md \
+    >>"$LOG_DIR/readme-update.log" 2>&1 \
+  && log "Ledger row appended" \
+  || log "WARN: ledger append failed; see readme-update.log"
+if [ "$PUSH" -eq 1 ]; then
+  git add README.md >>"$LOG_DIR/readme-update.log" 2>&1
+  if git diff --cached --quiet; then
+    log "README tables already current - nothing to commit"
+  else
+    git commit -m "docs: record $BENCHMARK run (ledger + benchmarks table)" \
+      >>"$LOG_DIR/readme-update.log" 2>&1
+    git fetch origin main >>"$LOG_DIR/readme-update.log" 2>&1
+    git merge --no-edit origin/main >>"$LOG_DIR/readme-update.log" 2>&1
+    if git push origin main >>"$LOG_DIR/readme-update.log" 2>&1; then
+      log "README tables pushed"
+    else
+      log "WARN: README push failed; see readme-update.log - committed locally"
+    fi
+  fi
+else
+  log "Skipping README push (--no-push) - changes are local only"
+fi
+cd "$EVALUATOR_DIR" || exit 1
 
 {
   echo "# Campaign summary — $BENCHMARK ($STAMP)"
@@ -732,9 +771,12 @@ for p in led:
   echo
   echo "## Next step"
   echo
-  echo "Results are saved locally under logs/ (and under submissions/crsbench/"
-  echo "if evidence was collected). Review the verdicts above, then decide"
-  echo "whether to push the evidence. A 0-patch Patcher is a failure, not a blank."
+  echo "Stage 5 already auto-updated both README tables: the \"Benchmarks -"
+  echo "Finder and Patcher status\" row (via record-run.py) and the \"Test runs"
+  echo "(ledger)\" row with per-metric source links (via append-ledger-row.py)."
+  echo "The human job: name each failure's cause (auth/config/infra vs CRS"
+  echo "quality) in the Benchmarks Notes, and add any real bug to"
+  echo "docs/CURRENT-GAPS.md. A 0-patch Patcher is a failure, not a blank."
 } > "$SUMMARY"
 
 log "Summary written: $SUMMARY"

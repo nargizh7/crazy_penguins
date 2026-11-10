@@ -143,22 +143,22 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   fi
 fi
 
-if [[ -n "${LITELLM_UPSTREAM_BASE_URL:-}" && -n "${LITELLM_UPSTREAM_API_KEY:-}" ]]; then
-  note_ok 'LiteLLM upstream URL and API key are available for the default workflow.'
-elif [[ -n "${LITELLM_UPSTREAM_BASE_URL:-}" || -n "${LITELLM_UPSTREAM_API_KEY:-}" ]]; then
-  note_warn 'LiteLLM mode needs both LITELLM_UPSTREAM_BASE_URL and LITELLM_UPSTREAM_API_KEY.'
-elif [[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; then
-  note_ok 'CLAUDE_CODE_OAUTH_TOKEN is available. Use --auth-mode oauth.'
+# The shared proxy needs both the Finder's DeepSeek route and the qualification
+# Patcher's organizer GLM route.
+if [[ -n "${DEEPSEEK_API_BASE_URL:-}" && -n "${DEEPSEEK_API_KEY:-}" ]]; then
+  note_ok 'Private DeepSeek URL and API key are available for the default workflow.'
+elif [[ -n "${DEEPSEEK_API_BASE_URL:-}" || -n "${DEEPSEEK_API_KEY:-}" ]]; then
+  note_warn 'LiteLLM mode needs both DEEPSEEK_API_BASE_URL and DEEPSEEK_API_KEY.'
 else
-  note_warn 'No LiteLLM upstream credentials or Claude OAuth token were found. Finder/Patcher runs will fail before prepare/build.'
+  note_warn 'No DeepSeek credentials were found. Finder/Patcher runs will fail before prepare/build.'
 fi
 
-if [[ -n "${DEEPSEEK_API_BASE_URL:-}" && -n "${DEEPSEEK_API_KEY:-}" ]]; then
-  note_ok 'Private DeepSeek URL and API key are available for the cheap-first cascade.'
-elif [[ -n "${DEEPSEEK_API_BASE_URL:-}" || -n "${DEEPSEEK_API_KEY:-}" ]]; then
-  note_warn 'DeepSeek cascade needs both DEEPSEEK_API_BASE_URL and DEEPSEEK_API_KEY.'
+if [[ -n "${LITELLM_UPSTREAM_BASE_URL:-}" && -n "${LITELLM_UPSTREAM_API_KEY:-}" ]]; then
+  note_ok 'Organizer LiteLLM upstream credentials are available for Patcher escalation.'
+elif [[ -n "${LITELLM_UPSTREAM_BASE_URL:-}" || -n "${LITELLM_UPSTREAM_API_KEY:-}" ]]; then
+  note_warn 'LiteLLM mode needs both LITELLM_UPSTREAM_BASE_URL and LITELLM_UPSTREAM_API_KEY.'
 else
-  note_warn 'Private DeepSeek credentials are absent; use a GLM-only profile or add both values to .env.'
+  note_warn 'No organizer LiteLLM credentials were found. The qualification Patcher GLM route will not work.'
 fi
 
 if ((status != 0)); then

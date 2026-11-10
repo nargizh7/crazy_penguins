@@ -15,7 +15,7 @@ class CostLedger:
             except (OSError,ValueError,TypeError):
                 self.records=[]
     @property
-    def spent(self):return sum(float(r["reported_cost"] or r["estimated_litellm_cost"]) for r in self.records)
+    def spent(self):return sum(float(r["estimated_litellm_cost"] or r["reported_cost"]) for r in self.records)
     def can_start(self,reserve:float=0.0):return self.spent+reserve<self.ceiling
     def record(self,**values):
         record={"timestamp":time.time(),"worker_id":str(values.get("worker_id","unknown")),
