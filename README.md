@@ -17,13 +17,11 @@ The Finder and Patcher try `deepseek/deepseek-v4.1-flash` first and escalate to
 [`configs/patcher-claude-code.yaml`](configs/patcher-claude-code.yaml).
 [`submission.yaml`](submission.yaml) selects both components.
 
-You are viewing the **`qualification`** branch.
-
 ## Branches and repositories
 
 | Where | What it is |
 | --- | --- |
-| [`main`](https://github.com/nargizh7/crazy_penguins/tree/main) | Default branch; same code as `qualification`. |
+| [`main`](https://github.com/nargizh7/crazy_penguins/tree/main) | Default branch; same code as `final`. |
 | [`final`](https://github.com/nargizh7/crazy_penguins/tree/final) | Final-round submission. Run steps: [`docs/RUNBOOK.md`](https://github.com/nargizh7/crazy_penguins/blob/final/docs/RUNBOOK.md). |
 | [`qualification`](https://github.com/nargizh7/crazy_penguins/tree/qualification) | Qualification-round submission. Run steps: [`docs/RUNBOOK.md`](https://github.com/nargizh7/crazy_penguins/blob/qualification/docs/RUNBOOK.md). |
 | [crs-crazy-penguins-finder](https://github.com/nargizh7/crs-crazy-penguins-finder) | Standalone Finder, registered with OSS-CRS. |
