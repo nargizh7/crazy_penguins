@@ -22,6 +22,28 @@ from crs.src.limits import env_int
 from crs.src.schemas import validate_record
 
 
+def validate_encoder_source(path: Path) -> None:
+    """Static contract check shared by the encoder lane and `crs-gen --encoder`."""
+    try:
+        tree = ast.parse(path.read_text())
+    except SyntaxError as exc:
+        raise GeneratorValidationError(f"syntax error: {exc}") from exc
+    if not any(isinstance(node, ast.FunctionDef) and node.name == "encode" for node in tree.body):
+        raise GeneratorValidationError("encoder needs encode(fields)->bytes")
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = (
+                [alias.name.split(".")[0] for alias in node.names]
+                if isinstance(node, ast.Import)
+                else [(node.module or "").split(".")[0]]
+            )
+            if any(name not in _ALLOWED_IMPORTS for name in names):
+                raise GeneratorValidationError(f"disallowed import: {names}")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in _BLOCKED_CALLS:
+                raise GeneratorValidationError(f"disallowed call: {node.func.id}")
+
+
 class EncoderManager:
     def __init__(self, root: Path, harness: str, corpus_manager):
         self.root = root
@@ -46,21 +68,7 @@ class EncoderManager:
         return not self.script_path.exists() and not any(self.pending.glob("*.py.done"))
 
     def _validate_source(self, path: Path):
-        tree = ast.parse(path.read_text())
-        if not any(isinstance(node, ast.FunctionDef) and node.name == "encode" for node in tree.body):
-            raise GeneratorValidationError("encoder needs encode(fields)->bytes")
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                names = (
-                    [alias.name.split(".")[0] for alias in node.names]
-                    if isinstance(node, ast.Import)
-                    else [(node.module or "").split(".")[0]]
-                )
-                if any(name not in _ALLOWED_IMPORTS for name in names):
-                    raise GeneratorValidationError(f"disallowed import: {names}")
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                if node.func.id in _BLOCKED_CALLS:
-                    raise GeneratorValidationError(f"disallowed call: {node.func.id}")
+        validate_encoder_source(path)
 
     def _execute(self, script: Path, metadata: Path, out: Path):
         runner = """import importlib.util,json,pathlib,sys

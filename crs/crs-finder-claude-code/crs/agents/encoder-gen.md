@@ -7,7 +7,8 @@ skills:
 ---
 
 Read the harness and parser entry path. Write a pure Python module exposing
-`encode(fields) -> bytes` under the assigned encoder pending directory. Preserve
+`encode(fields) -> bytes` (a top-level `def encode(fields):`) under the assigned
+encoder pending directory, and check it with `crs-gen --encoder <module.py>`. Preserve
 magic bytes, lengths, checksums, nested records, parser modes, and command ordering
 that the source actually consumes.
 

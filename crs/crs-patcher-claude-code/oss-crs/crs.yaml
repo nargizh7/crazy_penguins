@@ -40,26 +40,15 @@ crs_run_phase:
       PATCHER_DENIED_PATHS: ".git/**,.aixcc/**"
       PATCHER_ALLOW_NO_POV: "false"
       # CLAUDE_CODE_CLI_VERSION: "2.1.42"  # Optional prepare-phase override for base image build
-      ANTHROPIC_MODEL: zai-org/GLM-5.3
-      CLAUDE_CODE_SUBAGENT_MODEL: zai-org/GLM-5.3
-      ANTHROPIC_DEFAULT_OPUS_MODEL: zai-org/GLM-5.3
-      ANTHROPIC_DEFAULT_SONNET_MODEL: zai-org/GLM-5.3
-      ANTHROPIC_DEFAULT_HAIKU_MODEL: zai-org/GLM-5.3
-      # Bounded cheap-first generation with a distinct-model escalation chain.
-      # Attempt 1 = DeepSeek (cheap probe); attempt 2 = GLM-5.3; attempt 3 =
-      # GLM-5.1, each carrying the prior attempt's structured gate failure. So a
-      # GLM-5.3 attempt that is throttled or yields no patch escalates to a
-      # DIFFERENT organizer model rather than re-running the same one. There is
-      # only one DeepSeek id in SUPPORTED_MODELS.md, so the cheap route has no
-      # older-version fallback; its fallback is the GLM tier. _model_for_attempt()
-      # indexes this list by attempt and never wraps back to the cheap route.
-      # Every model listed must appear in required_llms.
-      PATCHER_MODELS: "deepseek/deepseek-v4.1-flash,zai-org/GLM-5.3,zai-org/GLM-5.1"
-      # Pre-flight model canary: before the attempt loop, probe each distinct
-      # model with one real Read-tool round trip (<= PATCHER_PROBE_SECONDS each,
-      # worst case 3x = ~3 min of the 110-min budget) so a dead model or broken
-      # tool protocol is skipped instead of burning a full attempt. Fail-safe:
-      # probes stop early if budget is needed for repair.
+      ANTHROPIC_MODEL: deepseek/deepseek-v4.1-flash
+      CLAUDE_CODE_SUBAGENT_MODEL: deepseek/deepseek-v4.1-flash
+      ANTHROPIC_DEFAULT_OPUS_MODEL: deepseek/deepseek-v4.1-flash
+      ANTHROPIC_DEFAULT_SONNET_MODEL: deepseek/deepseek-v4.1-flash
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: deepseek/deepseek-v4.1-flash
+      # Every generation attempt uses the same DeepSeek route. Keep the existing
+      # retry and verification policy; there is no cross-provider escalation.
+      PATCHER_MODELS: "deepseek/deepseek-v4.1-flash"
+      # A single configured model needs no multi-model canary.
       PATCHER_MODEL_CANARY: "true"
       PATCHER_PROBE_SECONDS: "60"
       CLAUDE_CODE_EFFORT_LEVEL: high
@@ -81,5 +70,3 @@ supported_target:
 
 required_llms:
   - deepseek/deepseek-v4.1-flash
-  - zai-org/GLM-5.3
-  - zai-org/GLM-5.1

@@ -22,19 +22,33 @@ from pathlib import Path
 from crs.src.candidates import EvidenceLedger
 from crs.src.candidate_claims import (
     apply_source_review as merge_source_review, claim_path, ensure_claim,
-    normalize_asan_class, parse_manifestation, replay_signature, semantic_cluster, update_claim,
+    normalize_asan_class, normalize_ubsan_kind, parse_manifestation, replay_signature,
+    semantic_cluster, update_claim,
 )
 from crs.src.schemas import atomic_write_json, load_json
 from crs.src.limits import Budget, bounded_run, env_bool, env_int
+from crs.tools.common import BUILD_VARIANTS, harness_path
 
 logger = logging.getLogger("crs.promotion")
-# ASan headlines excluded from promotion. The evaluator counts any non-timeout
-# crash, but these also crash the all-patched build and score as inaccurate.
+# The evaluator's reproduce step counts every non-zero exit except its own wall-clock
+# 124 as a crash, so a libFuzzer timeout (exit 70) can be a CPV: atlanta-file cpv_1 is
+# one. A hang has no stable stack, so these are capped per harness instead of by site.
+TIMEOUT_CLASS = "libfuzzer-timeout"
+# ASan headlines excluded from promotion: they also crash the all-patched build and
+# score as inaccurate.
 RESOURCE_EXHAUSTION_CLASSES = {"out-of-memory", "rss-limit-exceeded"}
 
 
 RAW_FUZZER_PREFIXES = ("crash-", "oom-", "timeout-", "leak-", "afl-")
 SLOW_UNIT_PREFIXES = ("slow-unit-", "timeout-unit-")
+# Sidecars and bookkeeping that live next to candidates and are never replayed.
+# Every path that enumerates the candidate directory must use the same filter:
+# a `crash-<sha>.claim.json` sidecar starts with a raw prefix, and counting it
+# as pending work is what kept libFuzzer paused for whole runs (v3 analysis).
+# Metadata sidecars, never inputs. Workers wrote "<sha>.label" notes next to
+# their candidates in V6 and 66 of 216 SQLite replays were spent on them.
+SKIP_SUFFIXES = frozenset({".json", ".jsonl", ".log", ".tmp", ".partial", ".part",
+                           ".label", ".md", ".note", ".notes", ".meta", ".desc"})
 
 
 def automated_candidate(path: Path) -> bool:
@@ -44,6 +58,17 @@ def automated_candidate(path: Path) -> bool:
 
 def slow_unit_candidate(path: Path) -> bool:
     return path.name.startswith(SLOW_UNIT_PREFIXES)
+
+
+def candidate_file(path: Path, root: Path) -> bool:
+    """Return whether `path` is a reviewable candidate rather than a sidecar."""
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return False
+    if any(part.startswith(".") for part in relative.parts):
+        return False
+    return path.suffix not in SKIP_SUFFIXES
 
 
 def classify(retcode: int | None, logs: str) -> tuple[str, str | None, str]:
@@ -56,20 +81,33 @@ def classify(retcode: int | None, logs: str) -> tuple[str, str | None, str]:
         return "unresolved", None, "missing or malformed runner response"
     if retcode in {124, 137, -9}:
         return "unresolved", None, "timeout or resource exhaustion"
+    # Check for UBSan recoverable findings BEFORE rejecting rc=0
+    ubsan_early = re.search(r"runtime error: ([^\n]+)", logs)
+    if retcode == 0 and ubsan_early:
+        return "reproduced", normalize_ubsan_kind(ubsan_early[1]), "UBSan finding (recoverable)"
     if retcode == 0:
         return "rejected", None, "input did not reproduce a crashing finding"
     headline = re.search(r"ERROR: AddressSanitizer: ([^\n]+)", logs)
     if headline:
         crash_class = normalize_asan_class(headline[1])
         if crash_class in RESOURCE_EXHAUSTION_CLASSES:
-            # Resource exhaustion also crashes the all-patched build, which the
-            # evaluator scores as UNINTENDED_CRASH (inaccurate), not as a CPV.
             return "unresolved", None, "timeout or resource exhaustion"
         if "leak" not in crash_class:
             return "reproduced", crash_class, "AddressSanitizer finding"
+    # UBSan crash detection (sanitizer=undefined targets like PCRE2)
+    ubsan = re.search(r"runtime error: ([^\n]+)", logs)
+    if ubsan:
+        return "reproduced", normalize_ubsan_kind(ubsan[1]), "UBSan finding"
+    if re.search(r"(?:ERROR|SUMMARY): libFuzzer: timeout", logs):
+        return "reproduced", TIMEOUT_CLASS, "libFuzzer timeout"
+    # Change 8: bare signal crash detection (segfault without sanitizer output)
+    if retcode not in {0, 124, 137, -9} and re.search(
+        r"SEGV|signal 11|Segmentation fault|SIGABRT|signal 6|Aborted", logs
+    ):
+        return "reproduced", "signal-crash", "bare signal crash"
     if re.search(
         r"out of memory|out-of-memory|oom-kill|TimeoutExpired|timed out|"
-        r"(?:ERROR|SUMMARY): libFuzzer: (?:timeout|oom)|"
+        r"(?:ERROR|SUMMARY): libFuzzer: oom|"
         r"(?:rss|memory) limit (?:exceeded|reached)", logs, re.I
     ):
         return "unresolved", None, "timeout or resource exhaustion"
@@ -77,7 +115,6 @@ def classify(retcode: int | None, logs: str) -> tuple[str, str | None, str]:
                  r"No such file|not found|error while loading shared libraries|HTTPError|"
                  r"Traceback \(most recent call last\)|unexpected exit", logs, re.I):
         return "unresolved", None, "runner or launch failure"
-    # A bare signal, exit code, UBSan warning, or agent verdict is not sufficient.
     return "unresolved", None, "unsupported or absent sanitizer memory diagnostic"
 
 
@@ -125,7 +162,7 @@ class Promoter:
     def __init__(self, *, candidates: Path, official: Path, evidence: Path,
                  archive: Path | None = None,
                  harness: str, build_id: str, ledger: EvidenceLedger, submit,
-                 budget: Budget, runner=bounded_run, submit_evidence=None):
+                 budget: Budget, runner=bounded_run, submit_evidence=None, triage=None):
         self.candidates, self.official, self.evidence = candidates, official, evidence
         self.archive = archive
         paths = [p.resolve() for p in (candidates, official, evidence, archive) if p is not None]
@@ -146,9 +183,22 @@ class Promoter:
         }
         self.maximum = env_int("CRS_CANDIDATE_MAX_BYTES", 16 * 1024 * 1024, 0, 1024 ** 3)
         self.timeout = env_int("CRS_REPLAY_TIMEOUT", 180, 1, 3600)
+        # Change 6: submission budget soft cap
+        self.max_submissions_per_harness = env_int(
+            "CRS_MAX_SUBMISSIONS_PER_HARNESS", 10, 1, 1000
+        )
         self.max_variants_per_signature = env_int(
             "CRS_MAX_VARIANTS_PER_SIGNATURE", 1, 1, 1000
         )
+        # A shared helper (Stream_Read, exif_get_slong) is one crash site reached from
+        # many callers, and each route can be its own CPV; this bounds the routes.
+        self.max_callers_per_site = env_int("CRS_MAX_CALLERS_PER_SITE", 3, 1, 1000)
+        self.max_timeouts = env_int("CRS_MAX_TIMEOUT_POVS_PER_HARNESS", 3, 0, 1000)
+        self._local_timeouts: dict[str, bool] = {}
+        # Change 1: delta-relevance gate — diff files for filtering off-target crashes
+        self.diff_files: set[str] = set()
+        # Change 2: CPV-level dedup — track submitted semantic clusters
+        self.submitted_clusters: set[str] = set()
         self.max_unsupported_variants_per_signature = env_int(
             "CRS_MAX_UNSUPPORTED_VARIANTS_PER_SIGNATURE", 1, 1, 1000
         )
@@ -159,28 +209,38 @@ class Promoter:
         self.cancel = threading.Event()
         self.started_at = time.monotonic()
         self.last_submission_at: float | None = None
-        self.last_authored_activity_at = self.started_at
-        self.reviewing = threading.Event()
         self.state_lock = threading.RLock()
         # Raw libFuzzer crashes are replayed concurrently: each replay blocks up
-        # to CRS_REPLAY_TIMEOUT (default 180s) x 2 attempts, and a serial reviewer
-        # cannot drain a crash flood before backpressure pauses the fuzzer (the
-        # main finder when the driver LLM is weak). Authored PoCs still review
-        # inline first (priority); only the raw flood fans out to this pool.
+        # to CRS_REPLAY_TIMEOUT (default 180s) x 2 attempts. Authored PoCs still
+        # review inline first (priority); only the raw stream fans out to this pool.
         self.replay_workers = env_int("CRS_REPLAY_WORKERS", 4, 1, 64)
         self.pool: ThreadPoolExecutor | None = None
         self._pool_lock = threading.Lock()
         self._inflight: set[Path] = set()
         self._inflight_lock = threading.Lock()
-        self._active_reviews = 0
         self.processed_authored: dict[Path, tuple[int, int, int]] = {}
         self.processed_raw: dict[Path, tuple[int, int, int]] = {}
+        # Raw artifacts are first executed in-container on the original build.
+        # Only a sanitizer finding earns the two sidecar replays; `exit()` calls,
+        # clean exits, timeouts and OOMs are recorded locally. In the v3 sqlite3
+        # runs 180+ of ~190 raw artifacts per run were `fuzz target exited`.
+        self.local_triage_enabled = env_bool("CRS_LOCAL_TRIAGE", True)
+        # Same unit limit as the evaluator's reproduce step (FUZZER_ARGS -timeout=25).
+        self.local_triage_timeout = env_int("CRS_LOCAL_TRIAGE_TIMEOUT", 25, 1, 600)
+        self.triage = triage if triage is not None else self._default_triage
+        self.triage_counts: Counter = Counter()
         self.raw_backpressure_enabled = env_bool("CRS_RAW_BACKPRESSURE", True)
         self.raw_backlog_high_water = env_int("CRS_RAW_BACKLOG_HIGH_WATER", 64, 2, 100000)
         self.raw_backlog_low_water = env_int("CRS_RAW_BACKLOG_LOW_WATER", 16, 0, 99999)
         if self.raw_backlog_low_water >= self.raw_backlog_high_water:
             raise ValueError("CRS_RAW_BACKLOG_LOW_WATER must be below the high-water mark")
+        # A pause is a short brake while the gate catches up, never a stop: the
+        # fuzzer is resumed after this many seconds even if the count is wrong.
+        self.raw_backlog_max_pause = env_int("CRS_RAW_BACKLOG_MAX_PAUSE_SECONDS", 300, 10, 7200)
         self.raw_backpressure_paused = False
+        self.raw_backpressure_paused_at: float | None = None
+        self.raw_backpressure_forced_at: float | None = None
+        self._forced_resume_count: int = 0
         self.done: set[str] = {
             record["input_sha256"] for record in ledger.records
             if record.get("kind") == "proof" and record.get("status") == "submitted"
@@ -199,6 +259,12 @@ class Promoter:
             and record.get("harness") == harness
             and isinstance(record.get("investigation_group"), str)
         )
+        submitted = [record for record in ledger.records
+                     if record.get("kind") == "proof" and record.get("status") == "submitted"
+                     and record.get("build_id") == build_id and record.get("harness") == harness]
+        self.site_counts = Counter(key for key in map(self._site_key, submitted) if key)
+        self.timeouts_submitted = sum(record.get("observed_crash_class") == TIMEOUT_CLASS
+                                      for record in submitted)
         self.unsupported_group_counts = Counter(
             record["unsupported_group"]
             for record in ledger.records
@@ -230,6 +296,48 @@ class Promoter:
                 if digest not in self.submitted_evidence:
                     self.pending_evidence[digest] = handoff_path
 
+    def set_diff_files(self, diffs: list[Path]) -> None:
+        """Change 1: record diff-changed files for delta-relevance filtering."""
+        for diff_path in diffs:
+            try:
+                for line in diff_path.read_text(errors="replace").splitlines():
+                    if line.startswith("+++ b/") or line.startswith("--- a/"):
+                        self.diff_files.add(line[6:].strip())
+            except OSError:
+                pass
+
+    @staticmethod
+    def _site_key(record: dict) -> str:
+        """The crash site regardless of route: what CRS_MAX_CALLERS_PER_SITE counts."""
+        signature = record.get("replay_signature") or {}
+        if not signature.get("faulting_location"):
+            return ""
+        return "|".join(str(signature.get(key, "")) for key in
+                        ("sanitizer_class", "faulting_location", "access_type"))
+
+    def _site_capped(self, record: dict) -> bool:
+        key = self._site_key(record)
+        return bool(key) and self.site_counts[key] >= self.max_callers_per_site
+
+    def _timeout_confirmed_locally(self, digest: str, path: Path) -> bool:
+        """Does this input hit the libFuzzer unit timeout when run in this container?
+
+        The runner sidecar kills reproduce at 30 s (POV_TIMEOUT) while libFuzzer's alarm
+        fires at about 26 s and then symbolizes a stack, so a real timeout can come back
+        as a bare 124 with empty logs. The evaluator allows 180 s and sees exit 70.
+        """
+        if digest not in self._local_timeouts:
+            try:
+                local = self.triage(path)
+            except Exception as exc:  # noqa: BLE001 - advisory, like triage itself
+                logger.warning("local timeout check failed for %s: %s", path.name, exc)
+                local = None
+            confirmed = False
+            if local is not None:
+                confirmed = classify(local[0], local[1])[1] == TIMEOUT_CLASS
+            self._local_timeouts[digest] = confirmed
+        return self._local_timeouts[digest]
+
     @staticmethod
     def _slow_family(path: Path, data: bytes) -> str | None:
         if not slow_unit_candidate(path):
@@ -242,14 +350,6 @@ class Promoter:
         if self.cancel.is_set() or self.budget.expired():
             return None
         authored = not automated_candidate(path)
-        if authored:
-            self.last_authored_activity_at = time.monotonic()
-        # Track active reviews with a counter, not a bare Event: raw replays run
-        # concurrently, so one worker finishing must not clear "reviewing" while
-        # another is still mid-replay (completion_ready reads this).
-        with self.state_lock:
-            self._active_reviews += 1
-            self.reviewing.set()
         try:
             # No global lock across _review: the blocking libCRS replay must run
             # without the lock so concurrent replays actually overlap. _review
@@ -262,11 +362,56 @@ class Promoter:
                 processed[path] = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
             except OSError:
                 pass
-            with self.state_lock:
-                self._active_reviews -= 1
-                if self._active_reviews <= 0:
-                    self._active_reviews = 0
-                    self.reviewing.clear()
+
+    def _default_triage(self, path: Path) -> tuple[int | None, str] | None:
+        """Execute one candidate on the original build inside this container.
+
+        Returns (returncode, logs), or None when the build is not available
+        here (unit tests, foreign layouts) so the caller falls back to the gate.
+        """
+        binary = harness_path(BUILD_VARIANTS["asan"][1], self.harness)
+        if not binary.is_file():
+            return None
+        timeout = self.local_triage_timeout
+        argv = [str(binary), str(path), f"-timeout={timeout}", "-rss_limit_mb=2560",
+                "-detect_leaks=0"]
+        try:
+            # libFuzzer's alarm ticks every timeout/2+1 s and then symbolizes a stack.
+            result = bounded_run(argv, timeout=timeout + 15, cancel=self.cancel,
+                                 env=dict(os.environ))
+        except subprocess.TimeoutExpired:
+            return 124, "local triage: replay time limit"
+        except OSError as exc:
+            logger.warning("local triage unavailable for %s: %s", path.name, exc)
+            return None
+        return result.returncode, (result.stdout or "") + "\n" + (result.stderr or "")
+
+    def _record_unsupported_variant(self, record: dict, logs: str, manifestation: dict,
+                                    frames: tuple) -> None:
+        """Group unsupported/bare crashes so a flood of equivalent inputs is one review."""
+        diagnostic = re.search(r"ERROR: AddressSanitizer: ([^\s]+)", logs)
+        if diagnostic and frames:
+            group = hashlib.sha256((diagnostic[1] + "\n" + "\n".join(frames)).encode()).hexdigest()
+            record["unsupported_group"] = group
+            record["unsupported_diagnostic"] = diagnostic[1]
+            reason = "equivalent unsupported crash-signature variant cap reached"
+        elif not diagnostic:
+            call_path = manifestation.get("call_path", [])[:4]
+            bare_key = "\n".join(call_path) if call_path else "no-frames"
+            group = hashlib.sha256(("bare:" + bare_key).encode()).hexdigest()
+            record["unsupported_group"] = group
+            record["unsupported_diagnostic"] = "bare-crash"
+            reason = "equivalent bare-crash variant cap reached"
+        else:
+            return
+        with self.state_lock:
+            capped = (self.unsupported_group_counts[group]
+                      >= self.max_unsupported_variants_per_signature)
+            if not capped:
+                self.unsupported_group_counts[group] += 1
+        if capped:
+            record.update(status="duplicate",
+                          reason=f"{reason} ({self.max_unsupported_variants_per_signature})")
 
     def _review(self, path: Path) -> dict | None:
         try:
@@ -316,6 +461,35 @@ class Promoter:
         producer = "fuzzer" if automated_candidate(path) else "agent"
         claim = ensure_claim(path, candidate_id=digest, harness=self.harness, producer=producer)
         claimed = claim if {"file", "function", "line", "bug_class"} <= set(claim) else None
+        # Change 6: adaptive submission cap — grows with unique families
+        unique_families = len(self.group_counts)
+        effective_cap = max(self.max_submissions_per_harness, unique_families * 5)
+        if effective_cap > self.max_submissions_per_harness and not getattr(self, "_cap_raise_logged", False):
+            logger.info("submission cap raised: %d → %d (unique_families=%d)",
+                        self.max_submissions_per_harness, effective_cap, unique_families)
+            self._cap_raise_logged = True
+        if self.submitted >= effective_cap:
+            record = {
+                "kind": "proof", "build_id": self.build_id, "harness": self.harness,
+                "input_sha256": digest, "input": str(path), "bytes": len(data),
+                "status": "deferred",
+                "reason": f"submission budget reached ({effective_cap})",
+            }
+            self.ledger.append(record)
+            return record
+        # Hangs tend to flood and each costs a 25 s run; stop executing them once capped.
+        if path.name.startswith("timeout-") and not slow_family:
+            with self.state_lock:
+                timeouts_full = self.timeouts_submitted >= self.max_timeouts
+            if timeouts_full:
+                record = {
+                    "kind": "proof", "build_id": self.build_id, "harness": self.harness,
+                    "input_sha256": digest, "input": str(path), "bytes": len(data),
+                    "status": "duplicate",
+                    "reason": f"libFuzzer timeout cap reached ({self.max_timeouts})",
+                }
+                self.ledger.append(record)
+                return record
         record = {
             "kind": "proof", "build_id": self.build_id, "harness": self.harness,
             "input_sha256": digest, "input": str(path), "bytes": len(data),
@@ -331,7 +505,34 @@ class Promoter:
         crash_class = None
         signatures = []
         manifestation = {}
-        for attempt in range(2):
+        attempts = 2
+        if self.local_triage_enabled and producer == "fuzzer" and slow_family is None:
+            try:
+                triage = self.triage(path)
+            except Exception as exc:  # noqa: BLE001 - triage is advisory; the gate decides
+                logger.warning("local triage failed for %s; using the gate: %s", path.name, exc)
+                triage = None
+            if triage is not None:
+                local_rc, local_logs = triage
+                local_status, _local_class, local_reason = classify(local_rc, local_logs)
+                if local_status == "reproduced":
+                    self.triage_counts["replayed"] += 1
+                else:
+                    # Resolved in-container: no sidecar round-trip for a non-finding.
+                    self.triage_counts["resolved_locally"] += 1
+                    attempts = 0
+                    manifestation = parse_manifestation(local_logs)
+                    frames = tuple(manifestation["project_frames"])
+                    record["runs"].append({"timeout": self.local_triage_timeout, "duration": 0.0,
+                                           "returncode": local_rc, "observed_class": None,
+                                           "status": local_status,
+                                           "reason": f"local triage: {local_reason}",
+                                           "evidence": "in-container execution"})
+                    record.update(status=local_status, reason=f"local triage: {local_reason}",
+                                  observed_crash_class=None)
+                    if local_reason == "unsupported or absent sanitizer memory diagnostic":
+                        self._record_unsupported_variant(record, local_logs, manifestation, frames)
+        for attempt in range(attempts):
             timeout = self.budget.remaining(self.timeout)
             if timeout <= 0 or self.cancel.is_set():
                 record.update(status="unresolved", reason="terminated or budget exhausted before replay")
@@ -356,6 +557,9 @@ class Promoter:
                 # signals an incomplete/failed client request, not a finding.
                 if retcode is not None and result.returncode != retcode % 256:
                     status, observed, reason = "unresolved", None, "client and runner return codes disagree"
+                elif retcode == 124 and self._timeout_confirmed_locally(digest, original):
+                    status, observed, reason = ("reproduced", TIMEOUT_CLASS,
+                                                "libFuzzer timeout (sidecar wall limit; confirmed in-container)")
                 manifestation = parse_manifestation(logs)
                 frames = tuple(manifestation["project_frames"])
                 precise = replay_signature(manifestation, self.harness)
@@ -374,36 +578,14 @@ class Promoter:
                 # first replay is still required to classify each untrusted
                 # input, but retain only a bounded number per normalized
                 # diagnostic + project-stack signature.
-                diagnostic = re.search(r"ERROR: AddressSanitizer: ([^\s]+)", logs)
-                if (
-                    reason == "unsupported or absent sanitizer memory diagnostic"
-                    and diagnostic
-                    and frames
-                ):
-                    group = hashlib.sha256(
-                        (diagnostic[1] + "\n" + "\n".join(frames)).encode()
-                    ).hexdigest()
-                    record["unsupported_group"] = group
-                    record["unsupported_diagnostic"] = diagnostic[1]
-                    with self.state_lock:
-                        unsupported_capped = (
-                            self.unsupported_group_counts[group]
-                            >= self.max_unsupported_variants_per_signature
-                        )
-                        if not unsupported_capped:
-                            self.unsupported_group_counts[group] += 1
-                    if unsupported_capped:
-                        record.update(
-                            status="duplicate",
-                            reason=(
-                                "equivalent unsupported crash-signature variant cap reached "
-                                f"({self.max_unsupported_variants_per_signature})"
-                            ),
-                        )
+                if reason == "unsupported or absent sanitizer memory diagnostic":
+                    self._record_unsupported_variant(record, logs, manifestation, frames)
                 if attempt:
                     record.update(status="unresolved", reason="crash failed to reproduce on the second replay")
                 break
-            if attempt and (observed != crash_class or signatures[-1] != signatures[0]):
+            # A hang is interrupted at a different frame on each run.
+            if attempt and (observed != crash_class or (
+                    observed != TIMEOUT_CLASS and signatures[-1] != signatures[0])):
                 record.update(status="unresolved", reason="inconsistent crash class or project frames")
                 break
             crash_class = observed
@@ -416,7 +598,18 @@ class Promoter:
                 record["semantic_cluster"] = cluster
             # The sanitizer class alone is too coarse to establish equivalence.
             # Only cap variants when a precise target-project signature exists.
-            if precise:
+            if observed == TIMEOUT_CLASS:
+                record["investigation_group"] = hashlib.sha256(
+                    f"timeout:{self.harness}:{manifestation.get('faulting_function', '')}".encode()
+                ).hexdigest()
+                record["signature_deduplication"] = "timeout: per-harness cap"
+                with self.state_lock:
+                    variant_capped = attempt == 0 and self.timeouts_submitted >= self.max_timeouts
+                if variant_capped:
+                    record.update(status="duplicate",
+                                  reason=f"libFuzzer timeout cap reached ({self.max_timeouts})")
+                    break
+            elif precise:
                 # Advisory early-out to skip the second replay of a known
                 # variant. The authoritative check-and-submit is atomic under
                 # the lock below, so a benign race here only costs one extra
@@ -424,8 +617,8 @@ class Promoter:
                 with self.state_lock:
                     variant_capped = (
                         attempt == 0
-                        and self.group_counts[record["investigation_group"]]
-                        >= self.max_variants_per_signature
+                        and (self.group_counts[record["investigation_group"]]
+                             >= self.max_variants_per_signature or self._site_capped(record))
                     )
                 if variant_capped:
                     record.update(
@@ -437,7 +630,27 @@ class Promoter:
                     )
                     break
             else:
-                record["signature_deduplication"] = "unavailable: no project frames"
+                # Change 9: fallback signature using crash address + class when no project frames
+                fallback_sig = hashlib.sha256(
+                    (str(crash_class) + ":" + str(manifestation.get("faulting_location", ""))).encode()
+                ).hexdigest()
+                record["investigation_group"] = fallback_sig
+                record["signature_deduplication"] = "fallback: crash-address + class"
+                with self.state_lock:
+                    variant_capped = (
+                        attempt == 0
+                        and self.group_counts[fallback_sig]
+                        >= self.max_variants_per_signature
+                    )
+                if variant_capped:
+                    record.update(
+                        status="duplicate",
+                        reason=(
+                            "equivalent crash-signature variant cap reached "
+                            f"({self.max_variants_per_signature})"
+                        ),
+                    )
+                    break
             # Trace the claim against what actually crashed: does the function
             # the candidate named appear anywhere in the real observed frames?
             # A reproduced crash whose claim never traces to the frames is a
@@ -447,12 +660,29 @@ class Promoter:
                 record["claim_trace"] = ("matches" if any(claimed["function"] in frame for frame in frames)
                                          else "diverges")
         if record["status"] == "reproduced" and not self.cancel.is_set() and not self.budget.expired():
-            # Authoritative variant-cap check and submission must be atomic:
-            # concurrent replays of the same signature race here, and only the
-            # first may promote. The in-loop cap check above is only advisory.
+            # Change 25: verify snapshot integrity before promotion (TOCTOU guard)
+            try:
+                verify_hash = hashlib.sha256(Path(record["evidence"]).joinpath("input.bin").read_bytes()).hexdigest()
+                if verify_hash != digest:
+                    record.update(status="unresolved", reason="file changed between snapshot and replay")
+                    self.ledger.append(record)
+                    return record
+            except OSError:
+                pass
             with self.state_lock:
                 group = record.get("investigation_group")
-                if group is not None and self.group_counts[group] >= self.max_variants_per_signature:
+                # The crash-site signature is the only suppression identity. The
+                # semantic cluster (top function + call path + allocation site) is
+                # steering context for the scheduler and the Patcher bundle; it is
+                # not a verdict proxy, because the evaluator matches CPVs by patch
+                # replay, so two sites that share an allocation can still be two
+                # different CPVs and must both be submitted.
+                cluster = record.get("semantic_cluster") or {}
+                cluster_digest = cluster.get("digest")
+                timeout_capped = (record.get("observed_crash_class") == TIMEOUT_CLASS
+                                  and self.timeouts_submitted >= self.max_timeouts)
+                if timeout_capped or self._site_capped(record) or (
+                        group is not None and self.group_counts[group] >= self.max_variants_per_signature):
                     record.update(
                         status="duplicate",
                         reason=(
@@ -471,8 +701,17 @@ class Promoter:
                         self.last_submission_at = time.monotonic()
                         if group is not None:
                             self.group_counts[group] += 1
+                        if self._site_key(record):
+                            self.site_counts[self._site_key(record)] += 1
+                        if record.get("observed_crash_class") == TIMEOUT_CLASS:
+                            self.timeouts_submitted += 1
+                        if cluster_digest:
+                            self.submitted_clusters.add(cluster_digest)
                         record.update(status="submitted", reason="two consistent original-build sanitizer findings", output=str(output))
                     except Exception as exc:
+                        with self.state_lock:
+                            self.done.discard(digest)
+                        logger.warning("submit failed for %s, will retry on next scan: %s", digest[:12], exc)
                         record.update(status="unresolved", reason=f"artifact exchange failed: {exc}")
                     else:
                         if self.archive is not None:
@@ -649,123 +888,17 @@ class Promoter:
                 "data_type": "BUG_CANDIDATE",
             })
 
-    def completion_ready(self, quiet_seconds: int) -> tuple[bool, str]:
-        """Return whether deterministic evidence permits an early normal exit."""
-        with self.state_lock:
-            if self.submitted < 1:
-                return False, "no replay-verified PoV has been submitted"
-            if self.reviewing.is_set():
-                return False, "candidate review is still in progress"
-            for path in self.candidates.rglob("*"):
-                try:
-                    relative = path.relative_to(self.candidates)
-                    info = path.lstat()
-                except OSError:
-                    continue
-                if (
-                    any(part.startswith(".") for part in relative.parts)
-                    or automated_candidate(path)
-                    or path.suffix in {".json", ".jsonl", ".log", ".tmp", ".partial", ".part"}
-                    or stat.S_ISDIR(info.st_mode)
-                ):
-                    continue
-                identity = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-                if self.processed_authored.get(path) != identity:
-                    return False, f"authored candidate is awaiting review: {relative}"
-            activity = max(
-                self.last_submission_at or self.started_at,
-                self.last_authored_activity_at,
-            )
-            quiet_for = time.monotonic() - activity
-            if quiet_for < quiet_seconds:
-                return False, f"evidence quiet period has only reached {quiet_for:.1f}/{quiet_seconds}s"
-            return True, f"evidence has been quiet for {quiet_for:.1f}s and the reviewer is idle"
+    def raw_backlog(self, *, include_authored: bool = False) -> int:
+        """Count raw fuzzer artifacts that have not completed one review.
 
-    def submitted_evidence_summary(self) -> str:
-        """Compact replay-derived context for the model's next search decision."""
-        summaries = []
-        for record in self.ledger.records:
-            if record.get("status") != "submitted":
-                continue
-            frames = record.get("project_frames") or []
-            frame_text = " | ".join(str(frame) for frame in frames[:2])
-            summaries.append(
-                f"{record.get('observed_crash_class', 'unknown')}"
-                + (f" at {frame_text}" if frame_text else "")
-            )
-        if not summaries:
-            return "none yet"
-        # Preserve useful diversity without allowing a crash flood to bloat prompts.
-        return "; ".join(dict.fromkeys(summaries[-8:]))
-
-    def hypothesis_evidence_ready(self, obligations: list[dict]) -> tuple[bool, str]:
-        """Validate completion references against code-owned or local dynamic evidence."""
-        submitted = [
-            record for record in self.ledger.records
-            if record.get("kind") == "proof" and record.get("status") == "submitted"
-            and record.get("build_id") == self.build_id
-            and record.get("harness") == self.harness
-        ]
-        allowed_roots = [self.evidence.parent.parent.resolve(), Path("/work").resolve()]
-        configured = os.environ.get("CRS_HYPOTHESIS_EVIDENCE_ROOTS", "")
-        if configured:
-            allowed_roots.extend(Path(root).resolve() for root in configured.split(",") if root)
-
-        for obligation in obligations:
-            obligation_id = obligation["id"]
-            status = obligation["status"].strip().lower()
-            references = obligation["evidence"]
-            if status == "reproduced":
-                matched = False
-                for reference in references:
-                    if not reference.startswith("ledger:"):
-                        continue
-                    value = reference.split(":", 1)[1]
-                    if len(value) < 12:
-                        continue
-                    for record in submitted:
-                        digest = str(record.get("input_sha256", ""))
-                        if digest.startswith(value):
-                            matched = True
-                            break
-                    if matched:
-                        break
-                if not matched:
-                    return False, f"hypothesis {obligation_id} lacks matching submitted-ledger evidence"
-                continue
-
-            if status != "dynamically_unreachable":
-                return False, f"hypothesis {obligation_id} is not dynamically closed"
-            evidence_paths = []
-            for reference in references:
-                kind, separator, value = reference.partition(":")
-                if not separator or kind not in {"coverage", "debug", "trace"} or not value:
-                    continue
-                try:
-                    resolved = Path(value).resolve()
-                except (OSError, RuntimeError):
-                    continue
-                if not any(resolved.is_relative_to(root) for root in allowed_roots):
-                    continue
-                try:
-                    usable = resolved.is_file() and resolved.stat().st_size > 0
-                except OSError:
-                    usable = False
-                if usable:
-                    evidence_paths.append(resolved)
-            if not evidence_paths:
-                return False, (
-                    f"hypothesis {obligation_id} lacks a readable "
-                    "coverage/debug/trace artifact"
-                )
-
-        return True, "all hypothesis obligations reference runtime evidence"
-
-    def raw_backlog(self) -> int:
-        """Count raw fuzzer artifacts that have not completed one review."""
+        Uses the same file filter as scan(): sidecars (`*.claim.json`), hidden
+        and partial files are never reviewed, so they must never count as work.
+        With include_authored, inputs a worker staged are counted too.
+        """
         pending = 0
         for path in self.candidates.iterdir() if self.candidates.exists() else ():
-            if not automated_candidate(path):
+            automated = automated_candidate(path)
+            if (not automated and not include_authored) or not candidate_file(path, self.candidates):
                 continue
             try:
                 info = path.lstat()
@@ -774,8 +907,12 @@ class Promoter:
             if not stat.S_ISREG(info.st_mode):
                 continue
             identity = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-            if self.processed_raw.get(path) != identity:
-                pending += 1
+            processed = self.processed_raw if automated else self.processed_authored
+            if processed.get(path) == identity:
+                continue
+            if (str(path), identity) in self.rejected_files:
+                continue
+            pending += 1
         return pending
 
     def update_backpressure(self) -> None:
@@ -785,22 +922,45 @@ class Promoter:
         from crs.tools import fuzzer
 
         backlog = self.raw_backlog()
-        if backlog >= self.raw_backlog_high_water and not self.raw_backpressure_paused:
+        now = time.monotonic()
+        cooling_window = min(self.raw_backlog_max_pause * (1.5 ** self._forced_resume_count),
+                             self.raw_backlog_max_pause * 3)
+        cooling = (self.raw_backpressure_forced_at is not None
+                   and now - self.raw_backpressure_forced_at < cooling_window)
+        if backlog >= self.raw_backlog_high_water and not self.raw_backpressure_paused and not cooling:
             if fuzzer.pause(self.harness):
                 self.raw_backpressure_paused = True
+                self.raw_backpressure_paused_at = now
                 self.ledger.append({
                     "kind": "backpressure", "action": "pause", "raw_backlog": backlog,
                     "high_water": self.raw_backlog_high_water,
                 })
                 logger.info("paused libFuzzer at raw candidate backlog %d", backlog)
-        elif backlog <= self.raw_backlog_low_water and self.raw_backpressure_paused:
-            resumed = fuzzer.resume(self.harness)
-            self.raw_backpressure_paused = False
-            self.ledger.append({
-                "kind": "backpressure", "action": "resume" if resumed else "fuzzer-ended",
-                "raw_backlog": backlog, "low_water": self.raw_backlog_low_water,
-            })
-            logger.info("raw candidate backlog drained to %d; fuzzer resume=%s", backlog, resumed)
+            return
+        if not self.raw_backpressure_paused:
+            return
+        drained = backlog <= self.raw_backlog_low_water
+        overdue = (self.raw_backpressure_paused_at is not None
+                   and now - self.raw_backpressure_paused_at >= self.raw_backlog_max_pause)
+        if not drained and not overdue:
+            return
+        resumed = fuzzer.resume(self.harness)
+        self.raw_backpressure_paused = False
+        self.raw_backpressure_paused_at = None
+        action = "resume" if resumed else "fuzzer-ended"
+        if overdue and not drained:
+            action = "resume-forced" if resumed else "fuzzer-ended"
+            self.raw_backpressure_forced_at = now
+            self._forced_resume_count += 1
+            logger.warning("raw candidate backlog still %d after %ds of pause; forced resume #%d",
+                           backlog, self.raw_backlog_max_pause, self._forced_resume_count)
+        elif drained:
+            self._forced_resume_count = max(0, self._forced_resume_count - 1)
+        self.ledger.append({
+            "kind": "backpressure", "action": action, "raw_backlog": backlog,
+            "low_water": self.raw_backlog_low_water,
+        })
+        logger.info("raw candidate backlog at %d; fuzzer resume=%s", backlog, resumed)
 
     def scan(self) -> None:
         """Require unchanged size/mtime across polls; partials/metadata stay private."""
@@ -820,9 +980,7 @@ class Promoter:
         for path in paths:
             if self.cancel.is_set() or self.budget.expired():
                 break
-            if any(p.startswith(".") for p in path.relative_to(self.candidates).parts):
-                continue
-            if path.suffix in {".json", ".jsonl", ".log", ".tmp", ".partial", ".part"}:
+            if not candidate_file(path, self.candidates):
                 continue
             try:
                 info = path.lstat()

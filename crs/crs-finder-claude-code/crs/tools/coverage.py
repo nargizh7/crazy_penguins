@@ -14,7 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from crs.src.limits import Budget, bounded_run
+from crs.src.limits import Budget, bounded_run, env_int
 
 from .common import (corpus_dir, have, require_harness, resolve_build_dir, run,
                      seed_from_boot)
@@ -48,21 +48,19 @@ def _generate_native(harness: str, corpus: Path, *, build_dir, out_dir: Path, ti
     hb = require_harness(bd, harness)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    profraw = out_dir / f"{harness}.profraw"
     profdata = out_dir / f"{harness}.profdata"
-
-    profraw.unlink(missing_ok=True)
     profdata.unlink(missing_ok=True)
-    # Replay the corpus (-runs=0 => no fuzzing, just execute provided inputs).
-    result = bounded_run([hb, str(corpus), "-runs=0"], timeout=budget.remaining(timeout),
-                         env={**os.environ, "LLVM_PROFILE_FILE": str(profraw)})
-    if result.returncode:
-        raise SystemExit(f"coverage replay failed: {result.stderr}")
+    for stale in out_dir.glob(f"{harness}.*.profraw"):
+        stale.unlink(missing_ok=True)
+    profraws, skipped = _collect_profiles(hb, corpus, out_dir=out_dir, harness=harness,
+                                          budget=budget)
+    if not profraws:
+        raise SystemExit("coverage replay produced no profile (is this a coverage build?)")
+    if skipped:
+        print(f"[crs-coverage] {skipped} corpus input(s) skipped (crash/exit/timeout in the "
+              f"coverage build); profile covers the rest", file=sys.stderr)
 
-    if not profraw.exists():
-        raise SystemExit(f"no profile produced at {profraw} (is this a coverage build?)")
-
-    profdata_tool, cov_tool = _pick_llvm(profraw, profdata, execute)
+    profdata_tool, cov_tool = _pick_llvm(profraws[0], profdata, execute)
     if profdata_tool is None:
         raise SystemExit(
             "no compatible llvm-profdata found for this profile version; "
@@ -70,7 +68,7 @@ def _generate_native(harness: str, corpus: Path, *, build_dir, out_dir: Path, ti
         )
     assert cov_tool is not None  # paired with profdata_tool by _pick_llvm
 
-    execute([profdata_tool, "merge", "-sparse", str(profraw), "-o", str(profdata)])
+    execute([profdata_tool, "merge", "-sparse", *map(str, profraws), "-o", str(profdata)])
 
     # Per-file + total numbers from JSON (robust vs. the wide, wrapping text table).
     files, totals = _cov_export(cov_tool, hb, profdata, execute=execute)
@@ -107,6 +105,73 @@ def _generate_native(harness: str, corpus: Path, *, build_dir, out_dir: Path, ti
     _print_native_summary(harness, totals, gap_files)
     print(f"[crs-coverage] full report (summary + annotations) -> {report_txt}")
     return report_txt
+
+
+def _corpus_inputs(corpus: Path, maximum: int) -> list[Path]:
+    """Newest `maximum` regular corpus files (deterministic order)."""
+    files = []
+    for path in corpus.iterdir():
+        try:
+            if path.is_file() and not path.name.startswith("."):
+                files.append((path.stat().st_mtime, path.name, path))
+        except OSError:
+            continue
+    files.sort(key=lambda item: (-item[0], item[1]))
+    return [item[2] for item in files[:maximum]]
+
+
+def _collect_profiles(hb: Path, corpus: Path, *, out_dir: Path, harness: str,
+                      budget: Budget) -> tuple[list[Path], int]:
+    """Replay the corpus in chunks and keep every profile that was produced.
+
+    One process over the whole corpus (`-runs=0 <dir>`) died in every v3 run: the
+    default 2 GiB RSS limit, or a single input that exits or crashes, lost the
+    whole measurement. Chunks are replayed with an explicit limit; a failing chunk
+    is bisected so only the offending inputs are skipped.
+    """
+    chunk_size = env_int("CRS_COVERAGE_CHUNK", 400, 1, 100000)
+    rss = env_int("CRS_COVERAGE_RSS_LIMIT_MB", 8192, 0, 262144)
+    unit_timeout = env_int("CRS_COVERAGE_UNIT_TIMEOUT", 25, 1, 600)
+    maximum = env_int("CRS_COVERAGE_MAX_INPUTS", 20000, 1, 10**7)
+    inputs = _corpus_inputs(corpus, maximum)
+    flags = [f"-rss_limit_mb={rss}", f"-timeout={unit_timeout}", "-detect_leaks=0",
+             "-close_fd_mask=3"]
+    profraws: list[Path] = []
+    skipped = 0
+    counter = 0
+
+    def replay(files: list[Path]) -> bool:
+        nonlocal counter
+        counter += 1
+        raw = out_dir / f"{harness}.{counter:05d}.profraw"
+        try:
+            result = bounded_run([hb, *map(str, files), *flags],
+                                 timeout=max(1, budget.remaining(unit_timeout * len(files) + 30)),
+                                 env={**os.environ, "LLVM_PROFILE_FILE": str(raw)})
+        except subprocess.TimeoutExpired:
+            raw.unlink(missing_ok=True)
+            return False
+        if result.returncode == 0 and raw.exists():
+            profraws.append(raw)
+            return True
+        raw.unlink(missing_ok=True)
+        return False
+
+    pending: list[list[Path]] = [inputs[i:i + chunk_size] for i in range(0, len(inputs), chunk_size)]
+    while pending:
+        if budget.expired():
+            skipped += sum(len(chunk) for chunk in pending)
+            break
+        chunk = pending.pop()
+        if replay(chunk):
+            continue
+        if len(chunk) == 1:
+            skipped += 1
+            continue
+        middle = len(chunk) // 2
+        pending.append(chunk[:middle])
+        pending.append(chunk[middle:])
+    return profraws, skipped
 
 
 # Coverage-mapping paths for the harness's own project live under /src; skip the
@@ -302,10 +367,133 @@ def per_input_target_coverage(harness: str, inputs: list[Path], target_file: str
     return results
 
 
+def _export_input(hb: Path, path: Path, budget: Budget, tools: list | None = None):
+    """Run one input on the coverage build and return (files, tools) from llvm-cov export."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="crs-trace-") as scratch:
+        raw = Path(scratch) / "in.profraw"
+        data = Path(scratch) / "in.profdata"
+        try:
+            run_result = bounded_run([hb, str(path)], timeout=max(1, budget.remaining(25)),
+                                     env={**os.environ, "LLVM_PROFILE_FILE": str(raw)})
+        except subprocess.TimeoutExpired:
+            return None, tools
+        if not raw.exists():
+            return None, tools
+        _ = run_result
+        execute = lambda argv: bounded_run(argv, timeout=max(1, budget.remaining(60)))
+        if not tools or tools[0] is None:
+            tools = list(_pick_llvm(raw, data, lambda argv, check=False: execute(argv)))
+            if tools[0] is None:
+                return None, tools
+        if execute([tools[0], "merge", "-sparse", str(raw), "-o", str(data)]).returncode:
+            return None, tools
+        exported = execute([tools[1], "export", str(hb), f"-instr-profile={data}"])
+        if exported.returncode:
+            return None, tools
+        try:
+            raw_files = json.loads(exported.stdout or "{}")["data"][0].get("files", [])
+        except (ValueError, KeyError, IndexError):
+            return None, tools
+        files = [{"name": entry.get("filename", ""),
+                  "covered": int(((entry.get("summary") or {}).get("lines") or {}).get("covered", 0)),
+                  "regions": entry.get("regions", []), "segments": entry.get("segments", [])}
+                 for entry in raw_files]
+        return files, tools
+
+
+def _function_executed(files: list[dict], file: str, start: int, end: int) -> bool:
+    """True when any covered region/segment of `file` overlaps [start, end]."""
+    item = next((entry for entry in files if _matches_source(str(entry.get("name", "")), file)), None)
+    if item is None:
+        return False
+    for region in item.get("regions", []):
+        if isinstance(region, list) and len(region) >= 5 and isinstance(region[4], int) and region[4] > 0:
+            rs, re_ = region[0], region[2]
+            if isinstance(rs, int) and isinstance(re_, int) and rs <= end and re_ >= start:
+                return True
+    for segment in item.get("segments", []):
+        if (isinstance(segment, list) and len(segment) >= 4 and isinstance(segment[0], int)
+                and isinstance(segment[2], int) and segment[2] > 0 and bool(segment[3])
+                and start <= segment[0] <= end):
+            return True
+    return False
+
+
+def chain_execution(files: list[dict], spans: list[tuple]) -> dict:
+    """Pure: which route functions ran and the first that did not.
+
+    `spans` are (function, file, start_line, end_line) in route order
+    (harness-side first). Execution feedback instead of speculation: the
+    answer a weak model needs after a candidate did not crash is "it never got
+    past X", not another reading pass.
+    """
+    executed: list[str] = []
+    first_unreached: str | None = None
+    for function, file, start, end in spans:
+        if _function_executed(files, str(file), int(start), int(end)):
+            executed.append(str(function))
+        elif first_unreached is None:
+            first_unreached = str(function)
+    return {"executed": executed, "first_unreached": first_unreached,
+            "route": [str(s[0]) for s in spans]}
+
+
+def trace_functions(harness: str, input_path: Path, spans: list[tuple], *,
+                    build_dir=None, timeout: int = 90) -> dict | None:
+    """Run one input on the coverage build and report route execution (see chain_execution)."""
+    budget = Budget(timeout)
+    hb = require_harness(resolve_build_dir("coverage", build_dir), harness)
+    files, _tools = _export_input(hb, Path(input_path), budget)
+    if files is None:
+        return None
+    result = chain_execution(files, spans)
+    result["input"] = str(input_path)
+    return result
+
+
 def generate(harness: str, corpus: Path, *, build_dir=None,
              out_dir: Path = Path("/work/coverage-report"), timeout: int = 900) -> Path:
     """Run coverage over `corpus`; write report to out_dir; return its path."""
     return _generate_native(harness, corpus, build_dir=build_dir, out_dir=out_dir, timeout=timeout)
+
+
+def _trace_cli(args) -> int:
+    from crs.src.call_graph import CallGraph
+    graph_path = Path(os.environ.get("CRS_CALLGRAPH_PATH", "/work/agent/state/call-graph.json"))
+    graph = CallGraph.load(graph_path)
+    if args.trace_functions:
+        names = [n.strip() for n in args.trace_functions.split(",") if n.strip()]
+    elif args.trace_target:
+        if graph is None:
+            print(f"crs-coverage: no call graph at {graph_path}; pass --trace-functions", file=sys.stderr)
+            return 2
+        names = graph.shortest_chain(args.trace_target) or [args.trace_target]
+    else:
+        print("crs-coverage: --trace-input needs --trace-target or --trace-functions", file=sys.stderr)
+        return 2
+    spans = []
+    for name in names:
+        where = graph.span(name) if graph is not None else None
+        if where is None:
+            print(f"  (no definition span for {name}; skipped)", file=sys.stderr)
+            continue
+        spans.append((name, where[0], where[1], where[2]))
+    if not spans:
+        print("crs-coverage: none of the functions have a known span", file=sys.stderr)
+        return 2
+    result = trace_functions(args.harness, args.trace_input, spans,
+                             build_dir=args.build_dir, timeout=min(args.timeout, 300))
+    if result is None:
+        print("crs-coverage: trace failed (coverage build missing or input timed out) — unknown",
+              file=sys.stderr)
+        return 1
+    print(f"input: {result['input']}")
+    print("route: " + " -> ".join(result["route"]))
+    print("executed: " + (" -> ".join(result["executed"]) or "(none of the route)"))
+    print("first unreached: " + (result["first_unreached"] or "none — the whole route executed; "
+                                                             "the blocker is inside the last function"))
+    return 0
 
 
 def main(argv=None) -> int:
@@ -318,11 +506,20 @@ def main(argv=None) -> int:
     ap.add_argument("--build-dir", default=None, help="Dir with coverage harness (default: coverage build via libCRS)")
     ap.add_argument("--out-dir", type=Path, default=Path("/work/coverage-report"))
     ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument("--trace-input", type=Path, default=None,
+                    help="Instead of a corpus report: run ONE input and say which functions on the "
+                         "static route to --trace-target it executes, and the first it never reaches")
+    ap.add_argument("--trace-target", default=None,
+                    help="Function the route ends at (route = harness call chain from crs-src)")
+    ap.add_argument("--trace-functions", default=None,
+                    help="Comma-separated functions to check instead of a computed route")
     args = ap.parse_args(argv)
     if not args.harness:
         print("crs-coverage: no harness (pass --harness <H> or set $OSS_CRS_TARGET_HARNESS)",
               file=sys.stderr)
         return 2
+    if args.trace_input is not None:
+        return _trace_cli(args)
 
     corpus = args.corpus or corpus_dir(args.harness)
     # Make sure the pool reflects at least the boot seeds before measuring.

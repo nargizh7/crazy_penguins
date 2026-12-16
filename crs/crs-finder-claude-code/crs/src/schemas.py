@@ -50,6 +50,10 @@ SCHEMAS: dict[str, dict[str, Field]] = {
         "target_locations": _f(list, required=False),
         "target_states": _f(dict, required=False),
         "coverage_priority": _f(int, float, required=False),
+        "vuln_score": _f(int, float, required=False),
+        "submission_boost": _f(int, float, required=False),
+        "engagement_boost": _f(int, float, required=False),
+        "visits": _f(int, required=False),
     },
     "Hypothesis": {
         "id": _f(str), "area_id": _f(str), "summary": _f(str),
@@ -88,9 +92,10 @@ SCHEMAS: dict[str, dict[str, Field]] = {
     },
     "ReconFinding": {
         "id": _f(str), "kind": _f(str, choices={"input-length", "allocation-copy",
-            "ownership", "parser-dispatch", "signed-conversion"}),
+            "ownership", "parser-dispatch", "signed-conversion", "integer-arithmetic",
+            "cert-c", "codeql-security", "benchmark-hint"}),
         "file": _f(str), "line": _f(int), "symbol": _f(str),
-        "source": _f(str, choices={"source", "codeql"}),
+        "source": _f(str, choices={"source", "codeql", "cert-c", "codeql-security", "benchmark-sarif"}),
         "operation": _f(str, required=False), "reason": _f(str, required=False),
     },
     "ReconSnapshot": {
@@ -153,14 +158,17 @@ SCHEMAS: dict[str, dict[str, Field]] = {
     "WorkerResult": {
         "task_id": _f(str), "status": _f(str), "artifacts": _f(list),
         "evidence": _f(list), "error": _f(str, type(None)),
+        "timed_out": _f(bool, required=False),
         "worker_type": _f(str, required=False), "area_id": _f(str, required=False),
         "target_id": _f(str, required=False),
         "model": _f(str, required=False), "model_tier": _f(str, required=False),
         "model_attempt": _f(int, required=False), "give_up": _f(bool, required=False),
         "usage": _f(dict, required=False), "reported_cost": _f(int, float, required=False),
+        "claude_code_cost": _f(int, float, required=False),
         "agent_log": _f(str, required=False), "candidate_count": _f(int, required=False),
         "model_summary": _f(str, required=False),
         "progress_outcomes": _f(list, required=False), "task_packet": _f(dict, required=False),
+        "refusal": _f(bool, required=False),
     },
     "HealthRecord": {
         "timestamp": _f(int, float), "free_disk": _f(int), "free_ram": _f(int),

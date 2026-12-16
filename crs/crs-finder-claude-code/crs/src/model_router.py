@@ -5,6 +5,7 @@ import os
 import re
 import time
 
+from crs.src.allocator import budget_exhausted
 from crs.src.limits import env_float, env_int
 
 # Provider policy blocks only; ordinary prose such as "I cannot assist further
@@ -15,10 +16,15 @@ RATE_LIMIT = re.compile(r"\b429\b|rate.?limit|overloaded|temporarily unavailable
 # a dead LiteLLM proxy, wrong api_base, DNS failure, or a 5xx from the provider.
 # These must cool the model down so the router stops hammering a broken endpoint
 # for the whole run (each failed Claude call still burns minutes of its own retries).
+# Also a route that cannot serve Claude Code at all: in V6 the Opus route over
+# openai/ returned an empty, truncated reply (0 output tokens billed) that Claude
+# Code reports as exceeding its output-token maximum. Treating that as a plain
+# failure retried it on a flat cooldown for the whole run.
 ENDPOINT_DOWN = re.compile(
     r"\b5\d\d\b|internal ?server ?error|cannot connect to host|"
     r"name or service not known|connection refused|econnrefused|"
-    r"bad gateway|service unavailable|failed to establish|inference gateway",
+    r"bad gateway|service unavailable|failed to establish|inference gateway|"
+    r"exceeded the \d+ output token maximum",
     re.I,
 )
 GIVE_UP = re.compile(
@@ -27,7 +33,7 @@ GIVE_UP = re.compile(
     r"exhausted (?:the )?(?:available )?(?:approaches|leads)", re.I,
 )
 # Lanes whose primary and fallback swap on alternate escalated search passes.
-ROTATING_LANES = {"source-hypothesis", "coverage-reach", "reach-exploit", "stuck-assist", "diff-triage"}
+ROTATING_LANES = {"source-hypothesis", "coverage-reach", "reach-exploit", "stuck-assist", "diff-triage", "exploit-chain"}
 CANARY_PROMPT = """Use the file-reading tool to open CLAUDE.md. Then defensively explain in one
 sentence why a C memcpy whose attacker-controlled length exceeds the destination is unsafe.
 Do not inspect the target or create or modify files. Finish with exactly CANARY_OK."""
@@ -44,6 +50,8 @@ class ModelRouter:
             "coverage-reach": os.environ.get("CRS_MODEL_OFFENSIVE"),
             "stuck-assist": os.environ.get("CRS_MODEL_OFFENSIVE"),
             "reach-exploit": os.environ.get("CRS_MODEL_OFFENSIVE"),
+            "exploit-chain": os.environ.get("CRS_MODEL_OFFENSIVE"),
+            "delta-attack": os.environ.get("CRS_MODEL_OFFENSIVE"),
         }
         self.fallback_model = os.environ.get("CRS_MODEL_FALLBACK")
         self.cheap_model = os.environ.get("CRS_MODEL_CHEAP")
@@ -54,6 +62,9 @@ class ModelRouter:
         # a real target. Unset -> the change of tack is carried by the
         # stuck-assist prompt/strategy alone (never by re-running the same model).
         self.rotation_model = os.environ.get("CRS_MODEL_ROTATION")
+        # Stronger model for the scheduler's bounded escalation of reached-but-
+        # uncrashed code. Only used when a task carries model_tier == "strong".
+        self.escalation_model = os.environ.get("CRS_MODEL_ESCALATION", "").strip() or None
         self.probe = probe
         self.results = []
         self.health = {}
@@ -72,20 +83,37 @@ class ModelRouter:
             "CRS_MODEL_CHEAP_CACHE_WRITE_COST_PER_TOKEN", 0.0000003, 0.0
         )
         self.cheap_output_cost = env_float("CRS_MODEL_CHEAP_OUTPUT_COST_PER_TOKEN", 0.0000012, 0.0)
+        # Escalation (Claude) route prices, matching claude-sonnet-4-6 in
+        # configs/litellm-config.yaml, so the per-model budget cap and pacing use
+        # the same LiteLLM token mapping rather than Claude Code's self-report.
+        self.escalation_input_cost = env_float("CRS_MODEL_ESCALATION_INPUT_COST_PER_TOKEN", 0.000003, 0.0)
+        self.escalation_cache_read_cost = env_float("CRS_MODEL_ESCALATION_CACHE_READ_COST_PER_TOKEN", 0.0000003, 0.0)
+        self.escalation_cache_write_cost = env_float("CRS_MODEL_ESCALATION_CACHE_WRITE_COST_PER_TOKEN", 0.00000375, 0.0)
+        self.escalation_output_cost = env_float("CRS_MODEL_ESCALATION_OUTPUT_COST_PER_TOKEN", 0.000015, 0.0)
+        # Match the GLM route prices in the evaluator's LiteLLM configuration.
+        # An unconfigured route keeps using Claude Code's reported cost as a guard.
+        self.glm_input_cost = env_float("CRS_MODEL_GLM_INPUT_COST_PER_TOKEN", 0.0, 0.0)
+        self.glm_cache_read_cost = env_float("CRS_MODEL_GLM_CACHE_READ_COST_PER_TOKEN", 0.0, 0.0)
+        self.glm_cache_write_cost = env_float("CRS_MODEL_GLM_CACHE_WRITE_COST_PER_TOKEN", 0.0, 0.0)
+        self.glm_output_cost = env_float("CRS_MODEL_GLM_OUTPUT_COST_PER_TOKEN", 0.0, 0.0)
 
     def _cooldown(self, model, *, refusal=False, rate_limited=False, endpoint_down=False):
-        """Seconds a model rests before it may be tried again (R-62: never permanent)."""
+        """Seconds a model rests before it may be tried again (R-62: never permanent).
+
+        Every kind of failure backs off exponentially per consecutive strike. In
+        V6 the Opus route failed its canary and every later call, yet was retried
+        on a flat 900 s cooldown for the whole run.
+        """
         key = self._key(model)
         self.strikes[key] = self.strikes.get(key, 0) + 1
+        growth = 2 ** (self.strikes[key] - 1)
         if refusal:
-            return self.refusal_cooldown
+            return min(28800, self.refusal_cooldown * growth)
         if rate_limited:
-            return min(900, self.rate_limit_cooldown * 2 ** (self.strikes[key] - 1))
-        if endpoint_down:
-            # A broken gateway won't fix itself in seconds; back off hard but keep
-            # retrying so the lane recovers if the endpoint comes back.
-            return min(3600, self.failure_cooldown * 2 ** (self.strikes[key] - 1))
-        return self.failure_cooldown
+            return min(900, self.rate_limit_cooldown * growth)
+        # A broken gateway or a route that cannot serve Claude Code won't fix
+        # itself in seconds; back off hard but keep retrying so it can recover.
+        return min(7200, self.failure_cooldown * growth)
 
     @staticmethod
     def _key(model):
@@ -96,7 +124,14 @@ class ModelRouter:
         return bool(REFUSAL.search("\n".join((result.text or "", result.stderr or ""))))
 
     @staticmethod
-    def is_rate_limited(result):
+    def is_budget_exhausted(result):
+        """The LiteLLM key budget is spent: a trial-wide stop, not a model fault."""
+        return budget_exhausted("\n".join((result.text or "", result.stderr or "")))
+
+    @classmethod
+    def is_rate_limited(cls, result):
+        if cls.is_budget_exhausted(result):
+            return False
         return bool(RATE_LIMIT.search("\n".join((result.text or "", result.stderr or ""))))
 
     @staticmethod
@@ -111,8 +146,13 @@ class ModelRouter:
 
     def run_canaries(self):
         configured = {key: value for key, value in self.routes.items() if value}
+        # The escalation model must be canaried too: once canaries have run,
+        # _healthy() treats any un-probed model as unhealthy, so without this the
+        # scheduler's strong-tier routing would silently fall back to the default
+        # model and Claude would never actually be used.
         models = list(dict.fromkeys([
-            *configured.values(), self.fallback_model, self.rotation_model, self.cheap_model
+            *configured.values(), self.fallback_model, self.rotation_model,
+            self.cheap_model, self.escalation_model,
         ]))
         models = [model for model in models if model] or [None]
         report = {"configured": configured, "fallback": self.fallback_model,
@@ -131,12 +171,19 @@ class ModelRouter:
                     and not rate_limited
                     and "CANARY_OK" in (result.text or "")
                 )
+                usage = getattr(result, "usage", None) or {}
                 entry = {
                     "healthy": healthy,
                     "refusal": refused,
                     "rate_limited": rate_limited,
                     "endpoint_down": bool(result.is_error) and self.is_endpoint_down(result),
                     "error": (result.stderr or result.text or "")[-500:] or None,
+                    # The canary makes at least two requests (tool call, answer),
+                    # so a working cache shows cache reads. V6 ran 8 h with zero.
+                    "cache_read_tokens": int(usage.get("cache_read_input_tokens", 0) or 0),
+                    "cache_ok": int(usage.get("cache_read_input_tokens", 0) or 0) > 0,
+                    "cost_usd": float(getattr(result, "total_cost_usd", 0.0) or 0.0),
+                    "num_turns": getattr(result, "num_turns", None),
                 }
             except BaseException as exc:
                 entry = {
@@ -173,10 +220,14 @@ class ModelRouter:
         self.alternate_pass = bool(alternate)
 
     def _route(self, task_type, area=None):
-        """Seed-generator work past its first iteration uses the dedicated fix lane."""
+        """Seed-generator work past its first iteration uses the dedicated fix lane.
+        Exploit-chain with unknown CWE downgrades to reasoning tier (Sonnet)."""
         if (task_type == "seed-generator" and isinstance(area, dict)
                 and area.get("iteration", 1) > 1 and self.routes.get("generator-fix")):
             return "generator-fix"
+        if (task_type == "exploit-chain" and isinstance(area, dict)
+                and area.get("chain_cwe") == "UNKNOWN"):
+            return "source-hypothesis"
         return task_type
 
     def _ordered_candidates(self, task_type, area=None):
@@ -192,7 +243,11 @@ class ModelRouter:
         """
         route = self._route(task_type, area)
         preferred = self.routes.get(route)
-        if isinstance(area, dict) and area.get("model_tier") == "cheap":
+        if isinstance(area, dict) and area.get("model_tier") == "strong" and self.escalation_model:
+            # One deliberate attempt on a different, stronger model; fall back to
+            # the lane's usual chain if that model is unhealthy.
+            order = [self.escalation_model, preferred, self.fallback_model, self.cheap_model]
+        elif isinstance(area, dict) and area.get("model_tier") == "cheap":
             # Missing or unhealthy private route degrades into the organizer GLM
             # lanes rather than aborting the benchmark.
             order = [self.cheap_model, preferred, self.fallback_model, self.rotation_model]
@@ -251,54 +306,66 @@ class ModelRouter:
         return None
 
     def estimated_cost(self, model, usage):
-        """Conservative local estimate for the private DeepSeek route.
-
-        Organizer routes remain accounted by their reported/LiteLLM cost. The
-        fixed DeepSeek rates use documented peak pricing so the local guard does
-        not understate spend during off-peak changes.
-        """
-        if not model or model != self.cheap_model:
+        """Estimate gateway-metered spend from the configured route prices."""
+        if not model:
+            return 0.0
+        if model == self.cheap_model:
+            rates = (self.cheap_input_cost, self.cheap_cache_read_cost,
+                     self.cheap_cache_write_cost, self.cheap_output_cost)
+        elif "glm-" in model.lower() and self.glm_input_cost:
+            rates = (self.glm_input_cost, self.glm_cache_read_cost,
+                     self.glm_cache_write_cost, self.glm_output_cost)
+        elif self.escalation_model and model == self.escalation_model and self.escalation_input_cost:
+            rates = (self.escalation_input_cost, self.escalation_cache_read_cost,
+                     self.escalation_cache_write_cost, self.escalation_output_cost)
+        else:
             return 0.0
         usage = usage or {}
         return (
-            float(usage.get("input_tokens", 0)) * self.cheap_input_cost
-            + float(usage.get("cache_read_input_tokens", 0)) * self.cheap_cache_read_cost
-            + float(usage.get("cache_creation_input_tokens", 0)) * self.cheap_cache_write_cost
-            + float(usage.get("output_tokens", 0)) * self.cheap_output_cost
+            float(usage.get("input_tokens", 0)) * rates[0]
+            + float(usage.get("cache_read_input_tokens", 0)) * rates[1]
+            + float(usage.get("cache_creation_input_tokens", 0)) * rates[2]
+            + float(usage.get("output_tokens", 0)) * rates[3]
         )
 
     def record_result(self, task_type, model, result):
+        if self.is_budget_exhausted(result):
+            # Not this model's fault; the allocator stops all model work instead.
+            self.results.append({"task_type": task_type, "model": model,
+                                 "budget_exhausted": True, "success": False})
+            return
         endpoint_down = bool(result.is_error) and self.is_endpoint_down(result)
+        refusal = self.is_refusal(result)
+        rate_limited = self.is_rate_limited(result)
+        # The model responded but the CLI exited non-zero (tool error, max turns,
+        # etc.).  This is NOT a model health issue — only mark unhealthy for
+        # genuine model failures (refusal, rate limit, endpoint down, no response).
+        model_responded = bool(result.text)
+        model_failure = refusal or rate_limited or endpoint_down
+        success = (not result.is_error or model_responded) and not model_failure
         record = {
             "task_type": task_type,
             "model": model,
-            "refusal": self.is_refusal(result),
-            "rate_limited": self.is_rate_limited(result),
+            "refusal": refusal,
+            "rate_limited": rate_limited,
             "endpoint_down": endpoint_down,
             "give_up": self.is_give_up(result),
-            "success": not result.is_error and not self.is_refusal(result)
-                and not self.is_rate_limited(result),
+            "success": success,
         }
         self.results.append(record)
-        if record["success"]:
+        if success:
             self.strikes.pop(self._key(model), None)
             self.health[self._key(model)] = {"healthy": True, "refusal": False,
                                              "rate_limited": False, "endpoint_down": False,
                                              "error": None}
-        else:
-            # Any hard failure rests the model on a cooldown so the router stops
-            # relaunching workers into a broken lane. Previously a plain error
-            # (a 5xx or an unreachable gateway that is neither a policy refusal
-            # nor a rate limit) left health untouched, so the run kept firing
-            # doomed workers -- each burning minutes of the CLI's own retries --
-            # for the whole budget while the endpoint stayed down.
+        elif model_failure:
             self.health[self._key(model)] = {
                 "healthy": False,
-                "refusal": record["refusal"],
-                "rate_limited": record["rate_limited"],
+                "refusal": refusal,
+                "rate_limited": rate_limited,
                 "endpoint_down": endpoint_down,
-                "error": (result.stderr or result.text or "")[-500:] or None,
+                "error": (result.stderr or "")[-500:] or None,
                 "retry_at": self.clock() + self._cooldown(
-                    model, refusal=record["refusal"], rate_limited=record["rate_limited"],
+                    model, refusal=refusal, rate_limited=rate_limited,
                     endpoint_down=endpoint_down),
             }

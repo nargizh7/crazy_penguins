@@ -26,7 +26,8 @@ libCRS run-pov /artifacts/candidates/{harness}/candidate.bin /work/replay --harn
 
 Omit `--rebuild-id` to run the original available build in the runner sidecar.
 Read `retcode`, `stdout.log`, and `stderr.log`; a nonzero exit without a supported
-sanitizer memory diagnostic is insufficient. Timeouts, OOM, unavailable runners,
+sanitizer memory diagnostic is insufficient. A deterministic `ERROR: libFuzzer: timeout`
+counts as a finding (keep the input as a candidate). OOM, unavailable runners,
 missing binaries and bare signals stay unresolved. Preserve raw output, source
 location, proposed root cause, and the dynamic check used to test it.
 

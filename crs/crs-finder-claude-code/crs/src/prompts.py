@@ -1,18 +1,19 @@
-"""Prompt construction for the Claude Code bug-finding node.
+"""Prompt assets for the Finder's Claude Code workers.
 
 CLAUDE.md is the single source of standing instructions. Its prose lives in the
 editable Jinja2 template ``crs/CLAUDE.md.j2`` (workflow + tools + conditional
 diff/seed/bug-candidate sections); ``build_claude_md()`` renders that template
 with the per-run variables. It auto-loads from the agent's cwd and is inherited
-by any Task sub-agents. There is no separate system prompt —
-``build_user_prompt()`` carries only the per-run task, and ``install_skills()``
-drops the runner-tool skills into .claude/skills/.
+by any Task sub-agents. ``load_role()`` / ``load_agent()`` supply the per-worker
+system prefix and ``install_skills()`` drops the runner-tool skills into
+.claude/skills/.
 
 To change the agent's standing instructions, edit ``crs/CLAUDE.md.j2`` (plain
 Markdown with a few ``{{ ... }}`` / ``{% ... %}`` placeholders) — not this file.
 """
 
 from __future__ import annotations
+import os
 
 import logging
 import shutil
@@ -33,17 +34,14 @@ _SKILLS_DIR = _CRS_ROOT / "skills"
 
 # The editable CLAUDE.md template (crs/CLAUDE.md.j2, rendered by build_claude_md()).
 _CLAUDE_MD_TEMPLATE = "CLAUDE.md.j2"
+_CLAUDE_MD_DELTA_TEMPLATE = "CLAUDE-delta.md.j2"
 
-# Role definitions for Claude Code subagents (crs/agents/<name>.md), installed
-# into .claude/agents at run time by the subagent-orchestration entrypoint
-# (crs/src/subagent_workflow.py) so the orchestrator can delegate to them by name.
+# Per-worker-type prompts (crs/agents/<name>.md) that the supervised controller
+# passes as the system prefix of each bounded `claude -p` worker session.
 _AGENTS_DIR = _CRS_ROOT / "agents"
 
-# Entrypoint role prompts (crs/roles/<name>.md): the system/role prompt an
-# entrypoint injects directly into its top-level `claude -p` — `pov-gen` for
-# crs/src/single_agent_workflow.py, `orchestrator` for crs/src/subagent_workflow.py.
-# Loaded (not installed) via load_role(); kept separate from the Task-tool
-# subagents above.
+# The default role prompt (crs/roles/pov-gen.md) used when a worker type has no
+# dedicated agent prompt.
 _ROLES_DIR = _CRS_ROOT / "roles"
 
 
@@ -93,29 +91,6 @@ def install_skills(source_dir: Path, harness: str) -> list[str]:
     return installed
 
 
-def install_agents(source_dir: Path, harness: str) -> list[str]:
-    """Copy crs/agents/*.md into source_dir/.claude/agents/, filling placeholders.
-
-    Installs the Claude Code subagent definitions (seed-gen, pov-gen,
-    pov-gen-cov) the subagent-orchestration entrypoint delegates to via the
-    Task tool. Returns the names installed.
-    """
-    target = Path(source_dir) / ".claude" / "agents"
-    if not _AGENTS_DIR.exists():
-        logger.warning("agents dir not found: %s", _AGENTS_DIR)
-        return []
-    target.mkdir(parents=True, exist_ok=True)
-    installed: list[str] = []
-    for md in sorted(_AGENTS_DIR.glob("*.md")):
-        content = (md.read_text()
-                   .replace("{harness}", harness)
-                   .replace("{source_dir}", str(source_dir)))
-        (target / md.name).write_text(content)
-        installed.append(md.stem)
-    logger.info("Installed agents into %s: %s", target, ", ".join(installed))
-    return installed
-
-
 def md_inline(value: str) -> str:
     """Return a markdown-safe inline code span for an arbitrary string."""
     value = str(value)
@@ -151,15 +126,27 @@ def build_claude_md(
     diffs: Sequence[Path],
     seeds: Sequence[Path],
     bug_candidates: Sequence[Path],
+    format_type: str = "unknown",
+    format_grammar: str = "",
+    cert_c_findings: Sequence[dict] | None = None,
+    cert_c_summary: dict[str, int] | None = None,
+    cert_c_high: Sequence[dict] | None = None,
+    codeql_security_findings: Sequence[dict] | None = None,
+    tampered_files: Sequence[dict] | None = None,
 ) -> str:
     """Render crs/CLAUDE.md.j2 into the per-run CLAUDE.md.
 
     All standing-instruction prose lives in the template; this function only
     supplies the per-run variables (paths, harness, language, and the
-    diff/seed/bug-candidate evidence that drives the conditional sections).
+    diff/seed/bug-candidate evidence that drives the conditional sections,
+    plus recon-enriched format/CERT-C/CodeQL data).
     """
     seed_dir = str(seeds[0].parent) if seeds else None
-    template = _jinja_env.get_template(_CLAUDE_MD_TEMPLATE)
+    # Delta runs get a short file: the long one's scan lists and tool rules pulled
+    # DeepSeek agents off the diff (V10 libexif). CRS_COMPACT_DELTA_PROMPT=false
+    # restores the full file.
+    compact = bool(diffs) and os.environ.get("CRS_COMPACT_DELTA_PROMPT", "true").lower() != "false"
+    template = _jinja_env.get_template(_CLAUDE_MD_DELTA_TEMPLATE if compact else _CLAUDE_MD_TEMPLATE)
     return template.render(
         language=language,
         sanitizer=sanitizer,
@@ -172,40 +159,11 @@ def build_claude_md(
         seeds=[str(s) for s in seeds],
         seed_dir=seed_dir,
         bug_candidates=[str(b) for b in bug_candidates],
+        format_type=format_type,
+        format_grammar=format_grammar,
+        cert_c_findings=cert_c_findings or [],
+        cert_c_summary=cert_c_summary or {},
+        cert_c_high=cert_c_high or [],
+        codeql_security_findings=codeql_security_findings or [],
+        tampered_files=tampered_files or [],
     )
-
-
-def build_user_prompt(
-    *,
-    target: str,
-    harness: str,
-    pov_dir: Path,
-    diffs: Sequence[Path],
-    seeds: Sequence[Path],
-    bug_candidates: Sequence[Path],
-) -> str:
-    """Build the `claude -p` user prompt (mirrors the reference finder)."""
-    lines = [
-        f"Find vulnerabilities in project {md_inline(target)} through harness {md_inline(harness)}.",
-        f"Stage finished candidate input bytes for runtime replay in {md_inline(str(pov_dir))}.",
-        "",
-        "Available evidence:",
-        f"- Diff files: {len(diffs)}",
-        f"- Seed files: {len(seeds)}",
-        f"- Bug-candidate files: {len(bug_candidates)}",
-    ]
-    if diffs:
-        lines.append("- Diff files: " + " ".join(md_inline(str(p)) for p in diffs))
-    if seeds:
-        lines.append(f"- Seed directory: {md_inline(str(seeds[0].parent))}")
-    if bug_candidates:
-        lines.append(
-            "- Bug-candidate report files: "
-            + " ".join(md_inline(str(p)) for p in bug_candidates)
-        )
-    lines += [
-        "",
-        "Read CLAUDE.md for workflow, environment, and submission instructions.",
-        "Find distinct vulnerabilities within the provided run budget.",
-    ]
-    return "\n".join(lines)

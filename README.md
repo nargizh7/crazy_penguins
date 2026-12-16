@@ -11,19 +11,17 @@ A Cyber Reasoning System that finds and fixes memory-safety bugs in **C/C++** ta
 - **Patcher** ([`crs/crs-patcher-claude-code`](crs/crs-patcher-claude-code)):
   writes and verifies a source patch for each PoV.
 
-The Finder and Patcher try `deepseek/deepseek-v4.1-flash` first and escalate to
-`zai-org/GLM-5.3` and `zai-org/GLM-5.1`, as set in
+The Finder and Patcher use only `deepseek/deepseek-v4.1-flash`, as set in
 [`configs/finder-claude-code.yaml`](configs/finder-claude-code.yaml) and
 [`configs/patcher-claude-code.yaml`](configs/patcher-claude-code.yaml).
+GLM routes remain in [`configs/litellm-config.yaml`](configs/litellm-config.yaml) but are not selected.
 [`submission.yaml`](submission.yaml) selects both components.
-
-You are viewing the **`main`** branch.
 
 ## Branches and repositories
 
 | Where | What it is |
 | --- | --- |
-| [`main`](https://github.com/nargizh7/crazy_penguins/tree/main) | Default branch; same code as `qualification`. |
+| [`main`](https://github.com/nargizh7/crazy_penguins/tree/main) | Default branch; same code as `final`. |
 | [`final`](https://github.com/nargizh7/crazy_penguins/tree/final) | Final-round submission. Run steps: [`docs/RUNBOOK.md`](https://github.com/nargizh7/crazy_penguins/blob/final/docs/RUNBOOK.md). |
 | [`qualification`](https://github.com/nargizh7/crazy_penguins/tree/qualification) | Qualification-round submission. Run steps: [`docs/RUNBOOK.md`](https://github.com/nargizh7/crazy_penguins/blob/qualification/docs/RUNBOOK.md). |
 | [crs-crazy-penguins-finder](https://github.com/nargizh7/crs-crazy-penguins-finder) | Standalone Finder, registered with OSS-CRS. |

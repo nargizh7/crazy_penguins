@@ -2,15 +2,156 @@
 
 from __future__ import annotations
 
+import configparser
 import hashlib
 import logging
 import os
 import shutil
 import subprocess
 import signal
+import zipfile
 from pathlib import Path
 
 logger = logging.getLogger("crs.tools")
+
+
+# --- Project fuzzing assets -------------------------------------------------
+# oss-fuzz build scripts copy `<harness>.options`, `*.dict` and
+# `<harness>_seed_corpus.zip` into $OUT. The organizer's own runner applies them;
+# the v3 runs fuzzed SQLite without `sql.dict` and pcre2 without its dictionary.
+def read_fuzzer_options(build_dir: Path | str, harness: str) -> dict[str, str]:
+    """Return the `[libfuzzer]` section of `<harness>.options`, or {}."""
+    path = Path(build_dir) / f"{harness}.options"
+    if not path.is_file():
+        return {}
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str  # type: ignore[assignment]
+    try:
+        parser.read_string(path.read_text(errors="replace"))
+    except configparser.Error as exc:
+        logger.warning("unreadable fuzzer options %s: %s", path, exc)
+        return {}
+    return dict(parser["libfuzzer"]) if parser.has_section("libfuzzer") else {}
+
+
+def find_dictionary(build_dir: Path | str, harness: str,
+                    options: dict[str, str] | None = None) -> Path | None:
+    """The dictionary the project ships for this harness, if unambiguous."""
+    build = Path(build_dir)
+    if options is None:
+        options = read_fuzzer_options(build, harness)
+    named = options.get("dict")
+    candidates = [build / named] if named else []
+    candidates.append(build / f"{harness}.dict")
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        except OSError:
+            continue
+    try:
+        dictionaries = sorted(p for p in build.glob("*.dict") if p.is_file() and p.stat().st_size > 0)
+    except OSError:
+        return None
+    return dictionaries[0] if len(dictionaries) == 1 else None
+
+
+def fuzz_assets(build_dir: Path | str, harness: str) -> dict:
+    """Dictionary, max_len and raw options for `harness` from the build output."""
+    options = read_fuzzer_options(build_dir, harness)
+    max_len = None
+    if "max_len" in options:
+        try:
+            max_len = int(options["max_len"])
+        except ValueError:
+            max_len = None
+    return {"dict": find_dictionary(build_dir, harness, options), "max_len": max_len,
+            "options": options}
+
+
+def seed_corpus_archives(build_dir: Path | str, harness: str) -> list[Path]:
+    """`<harness>_seed_corpus.zip` when it exists, else every sibling harness's archive.
+
+    oss-fuzz projects ship one archive per harness, but a custom harness often
+    has none while a sibling for the same input language does: sqlite3 ships
+    `ossfuzz_seed_corpus.zip` (SQL) and nothing for `customfuzz3`, which parses
+    the same SQL. Sibling seeds are a better start than an empty corpus; the
+    coverage merge discards what the harness cannot use.
+    """
+    build = Path(build_dir)
+    own = build / f"{harness}_seed_corpus.zip"
+    if own.is_file():
+        return [own]
+    try:
+        return sorted(p for p in build.glob("*_seed_corpus.zip") if p.is_file())
+    except OSError:
+        return []
+
+
+def import_seed_corpus_zip(build_dir: Path | str, harness: str, dst: Path, *,
+                           max_files: int = 5000, max_total_bytes: int = 64 * 1024 * 1024,
+                           max_file_bytes: int = 1024 * 1024) -> int:
+    """Unpack the seed archive(s) for `harness` into `dst` (sha1 names, bounded, deduped)."""
+    archives = seed_corpus_archives(build_dir, harness)
+    if not archives:
+        return 0
+    dst.mkdir(parents=True, exist_ok=True)
+    existing = {p.name for p in dst.iterdir() if p.is_file()}
+    added = total = 0
+    for path in archives:
+        try:
+            with zipfile.ZipFile(path) as archive:
+                for info in archive.infolist():
+                    if info.is_dir() or info.file_size == 0 or info.file_size > max_file_bytes:
+                        continue
+                    if added >= max_files or total + info.file_size > max_total_bytes:
+                        break
+                    data = archive.read(info)
+                    name = hashlib.sha1(data).hexdigest()
+                    if name in existing:
+                        continue
+                    (dst / name).write_bytes(data)
+                    existing.add(name)
+                    added += 1
+                    total += len(data)
+        except (zipfile.BadZipFile, OSError) as exc:
+            logger.warning("seed corpus archive %s unusable: %s", path, exc)
+        if added >= max_files or total >= max_total_bytes:
+            break
+    if added:
+        logger.info("imported %d seed(s) from %s into %s", added,
+                    ", ".join(p.name for p in archives), dst)
+    return added
+
+
+def write_dictionary(path: Path, tokens: list[str], base: Path | None = None,
+                     limit: int = 1000) -> Path | None:
+    """Write a libFuzzer/AFL dictionary: the project's entries first, then `tokens`."""
+    lines: list[str] = []
+    seen: set[str] = set()
+    if base is not None:
+        try:
+            for line in Path(base).read_text(errors="replace").splitlines():
+                stripped = line.strip()
+                if stripped and stripped not in seen:
+                    seen.add(stripped)
+                    lines.append(stripped)
+        except OSError as exc:
+            logger.warning("project dictionary %s unreadable: %s", base, exc)
+    for token in tokens:
+        escaped = token.replace("\\", "\\\\").replace('"', '\\"')
+        entry = f'"{escaped}"'
+        if entry not in seen:
+            seen.add(entry)
+            lines.append(entry)
+        if len(lines) >= limit:
+            break
+    if not lines:
+        return None
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n")
+    return path
 
 
 def candidate_output(harness: str, explicit=None) -> Path:

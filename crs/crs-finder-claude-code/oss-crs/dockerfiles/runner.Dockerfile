@@ -20,6 +20,11 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Some base-runner OSes mark system Python as externally managed (PEP 668);
 # we pip-install our package system-wide, so opt out globally.
 ENV PIP_BREAK_SYSTEM_PACKAGES=1
+# The evaluator pipes the finder's stdout to a file (not a TTY), so Python
+# block-buffers it; a SIGKILL at teardown then loses every buffered line and
+# the run leaves an empty log (seen on a 2026-11-07 run: 14 min alive, 0 bytes
+# logged). Unbuffered output makes an early/silent death diagnosable.
+ENV PYTHONUNBUFFERED=1
 
 # System + analysis tooling for the runner helpers (crs/tools) + the agent:
 #   gdb                  - C/C++ crash debugging. The agent runs gdb directly as a
@@ -41,6 +46,15 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && rm -rf /var/lib/apt/lists/*
 ARG CLAUDE_CODE_CLI_VERSION=2.1.165
 RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_CLI_VERSION}
+# Organizer rule (finals Q&A 2026-11-03): the CRS must run without downloading
+# anything. The CLI must never check for updates, send telemetry or error
+# reports, or make any other non-essential request at start-up; the model
+# traffic goes through the internal LiteLLM proxy only.
+ENV DISABLE_AUTOUPDATER=1 \
+    DISABLE_TELEMETRY=1 \
+    DISABLE_ERROR_REPORTING=1 \
+    DISABLE_BUG_COMMAND=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
 # CodeQL CLI bundle (CLI + extractors + precompiled standard query packs) so the
 # agent's crs-codeql tool can run queries against the codeql/db build output.
@@ -77,6 +91,6 @@ RUN pip3 install --require-hashes -r /opt/crs-finder-claude-code/requirements.lo
 # entrypoint from $CRS_ENTRYPOINT (set in the compose file's additional_env),
 # defaulting to run_crs. No rebuild needed to switch strategies/probes:
 #   run_crs            - supervised Finder controller (default)
-#   run_crs_subagents  - one orchestrator delegating to Claude Code subagents
+#   run_fuzzer_only    - matched control: fuzzers without LLM workers
 #   test_{gdb,codeql,fuzz,afl,coverage} - isolated tool probes
 ENTRYPOINT ["bash", "/opt/crs-finder-claude-code/crs/entrypoint/entrypoint.sh"]

@@ -257,4 +257,9 @@ if [[ -n "$ROOT_SLUG" ]]; then
       bash "$ROOT_SLUG" {} +
 fi
 
+# `*.log` is gitignored repo-wide, so raw logs never reach Git (V6's analysis
+# linked a worker.log that was not committed). Ship them compressed instead;
+# path scrubbing above has already run on the plain text.
+find "$OUT_DIR" -type f -name '*.log' -exec gzip -9nf {} + 2>/dev/null || true
+
 printf 'Collected compact %s evidence at %s\n' "$STAGE" "$OUT_DIR"
